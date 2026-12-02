@@ -198,6 +198,16 @@ class PlaybackRequestManager {
   }
 
   /**
+   * 请求仍是当前请求且尚未结束（解析音源或加载音频中）。
+   * @param requestId 请求ID
+   */
+  isRequestInFlight(requestId: string): boolean {
+    if (this.currentRequestId !== requestId) return false;
+    const status = this.requestMap.get(requestId)?.status;
+    return status === RequestStatus.PENDING || status === RequestStatus.ACTIVE;
+  }
+
+  /**
    * 检查请求是否应该中止（用于 AbortController）
    * @param requestId 请求ID
    * @returns AbortSignal 或 undefined

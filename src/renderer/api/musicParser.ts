@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/store';
 import type { SongResult } from '@/types/music';
 import { isElectron } from '@/utils';
 import { logPlayback, playbackErrorFields } from '@/utils/playbackLog';
+import { ONLINE_URL_TTL_MS } from '@/utils/playbackUrl';
 import requestMusic from '@/utils/request_music';
 
 import type { PlaybackLogData } from '../../shared/playbackLog';
@@ -42,8 +43,8 @@ const parseResultFields = (result?: MusicParseResult | null): PlaybackLogData =>
  * 缓存配置
  */
 const CACHE_CONFIG = {
-  // 音乐URL缓存时间：30分钟
-  MUSIC_URL_CACHE_TIME: 30 * 60 * 1000,
+  // 音乐URL缓存时间：网易云等音源的签名地址约 20 分钟失效，留出余量
+  MUSIC_URL_CACHE_TIME: ONLINE_URL_TTL_MS,
   // 失败缓存时间：1分钟（减少到 1 分钟以便更快恢复）
   FAILED_CACHE_TIME: 1 * 60 * 1000,
   // 重试配置
@@ -86,8 +87,10 @@ export class CacheManager {
         const cachedSources = cached.musicSources || [];
         const currentSources = musicSources || [];
 
-        // 如果音源配置不一致，清除缓存
-        if (JSON.stringify(cachedSources.sort()) !== JSON.stringify(currentSources.sort())) {
+        // 如果音源配置不一致，清除缓存。复制后再排序，避免原地改动设置里的音源顺序。
+        if (
+          JSON.stringify([...cachedSources].sort()) !== JSON.stringify([...currentSources].sort())
+        ) {
           console.log(`音源配置已变更，清除歌曲 ${id} 的缓存`);
           await deleteData('music_url_cache', id);
           report('source-config-changed');
@@ -458,9 +461,17 @@ class UnblockMusicStrategy implements MusicSourceStrategy {
       );
       console.log('尝试使用UnblockMusic解析:', unblockSources);
 
-      const result = await RetryHelper.withRetry(async () => {
-        return await getUnblockMusicAudio(id, data, unblockSources);
-      });
+      // 主进程已对快速失败重试并合并同曲并发请求，这里不再叠加一层重试。
+      // 主进程把异常转成 { error }，必须识别出来，否则会被当成普通空结果。
+      const result = await getUnblockMusicAudio(id, data, unblockSources);
+      if (diagnostics && typeof result?.attempts === 'number') {
+        diagnostics.attempts = result.attempts;
+      }
+      if (result?.error) {
+        if (diagnostics) Object.assign(diagnostics, { errorType: 'UnblockError', hasUrl: false });
+        CacheManager.addFailedCache(id, this.name);
+        return null;
+      }
 
       const adaptedResult = adaptParseResult(result);
       if (diagnostics) Object.assign(diagnostics, parseResultFields(adaptedResult));

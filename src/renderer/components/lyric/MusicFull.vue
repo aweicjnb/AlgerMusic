@@ -17,7 +17,10 @@
     ></div>
     <div
       id="drawer-target"
-      :class="[config.theme, { 'folia-stage-on': foliaActive }]"
+      :class="[
+        config.theme,
+        { 'folia-stage-on': foliaActive, 'folia-paper-stage': foliaActive && foliaStage === 'exam' }
+      ]"
       class="relative z-10"
       :data-rhythm-status="audioRhythm.status"
       :data-rhythm-bpm="audioRhythm.status === 'ready' ? audioRhythm.bpm : undefined"
@@ -28,7 +31,7 @@
       <!-- 浮名歌词动画 -->
       <folia-lyric-stage v-if="foliaActive" :mode="foliaStage" />
       <div v-if="foliaActive" class="folia-controls" :class="{ visible: foliaControlsVisible }">
-        <simple-play-bar :isDark="false" />
+        <simple-play-bar :isDark="foliaStage === 'exam'" :paper-surface="foliaStage === 'exam'" />
       </div>
 
       <!-- 左侧关闭按钮 -->
@@ -1289,6 +1292,16 @@ defineExpose({
 /* 背景每帧都在变，毛玻璃要反复重算 */
 .folia-stage-on .control-btn {
   backdrop-filter: none;
+}
+
+.folia-paper-stage :is(.control-left, .control-right) .control-btn {
+  background: rgba(255, 255, 252, 0.94);
+  border: 1px solid #b9c2c5;
+  box-shadow: 0 2px 6px rgb(24 39 48 / 0.12);
+
+  i {
+    color: #263b48;
+  }
 }
 
 .folia-controls {

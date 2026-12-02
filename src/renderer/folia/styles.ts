@@ -17,7 +17,8 @@ export const FOLIA_STYLES = [
   { value: 'lumiere', label: '绘光', description: '烟雾里的光束照亮刻字' },
   { value: 'tempera', label: '凝彩', description: '色块重组与反色文字' },
   { value: 'machi', label: '町景', description: '三维街景招牌逐字点亮' },
-  { value: 'minions', label: '小黄人举牌', description: '客厅里的小黄人接力举起歌词灯牌' }
+  { value: 'minions', label: '小黄人举牌', description: '客厅里的小黄人接力举起歌词灯牌' },
+  { value: 'exam', label: '我的青春', description: '作文答题卡上，歌词逐字落墨' }
 ] as const;
 
 export type FoliaStyle = (typeof FOLIA_STYLES)[number]['value'];

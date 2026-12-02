@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import { type MotionValue,motionValue } from 'framer-motion';
+import { type MotionValue, motionValue } from 'framer-motion';
 import type React from 'react';
 import { lazy, Suspense, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -52,7 +52,8 @@ const VISUALIZERS: Record<
       )
     }))
   ),
-  minions: lazy(() => import('./components/visualizer/minions/VisualizerMinions'))
+  minions: lazy(() => import('./components/visualizer/minions/VisualizerMinions')),
+  exam: lazy(() => import('./components/visualizer/exam/VisualizerExam'))
 };
 
 // 关掉每个字点亮前落下的色块（print stamp）

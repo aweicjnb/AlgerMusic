@@ -33,6 +33,8 @@
 
 新增（连接本播放器）：`mount.tsx`、`adapter.ts`、`styles.ts`、`i18n/useTranslation.ts`。
 
+新增原创样式「我的青春」位于 `components/visualizer/exam/`：三栏答题卡、原创青春短文、逐字墨迹与分页布局。复用现有歌词字素时间轴，字体独立采用 SIL OFL 许可；字体来源、处理方式和完整许可证见该目录下 `fonts/`。
+
 后六种样式目录原样复制，只在 `.tsx` 首行加了 `@jsxImportSource react`，并把 `react-i18next` 换成 `i18n/useTranslation.ts`。部分文件加了 `@ts-nocheck`，因为本项目的类型检查比原项目严格。`GlowWord.tsx` 的波纹居中方式改用 framer-motion 的 `x`/`y`，原因同上面的 Tailwind 差异。
 
 ## 后续接入的十种样式

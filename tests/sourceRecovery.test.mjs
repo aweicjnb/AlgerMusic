@@ -190,3 +190,50 @@ test('superseded parsing cannot bypass the cache or launch a source attempt', as
   assert.equal(state.calls, before);
   assert.equal(CacheManager.isInFailedCache(id, 'unblockMusic'), true);
 });
+
+test('an unblock error result is a failed attempt, not a silent empty result', async () => {
+  const id = 700006;
+  state.settings.enabledMusicSources = ['kuwo'];
+  state.result = { error: '音乐解析失败 (ID: 700006): 所有音源均未匹配到', attempts: 2 };
+  const requestId = playbackRequestManager.createRequest(song(id), true);
+  const before = state.calls;
+  const result = await MusicParser.parseMusic(id, song(id), requestId);
+  assert.equal(result.data.data, undefined);
+  assert.equal(state.calls, before + 1, 'the renderer no longer stacks its own retries');
+  const attempt = state.events.findLast(
+    (e) => e.event === 'source.parser-strategy' && e.data.requestId === requestId
+  );
+  assert.equal(attempt.data.outcome, 'error');
+  assert.equal(attempt.data.attempts, 2);
+  assert.equal(CacheManager.isInFailedCache(id, 'unblockMusic'), true);
+});
+
+test('checking the URL cache does not reorder the user settings array', async () => {
+  const id = 700007;
+  const sources = ['pyncmd', 'kuwo', 'migu'];
+  state.settings.enabledMusicSources = sources;
+  state.database.set(`music_url_cache:${id}`, {
+    id,
+    data: { data: { code: 200, message: 'ok', data: { url: 'https://example.test/c.mp3' } } },
+    musicSources: ['migu', 'kuwo', 'pyncmd'],
+    createTime: Date.now()
+  });
+  const result = await MusicParser.parseMusic(id, song(id));
+  assert.equal(result.data.data.url, 'https://example.test/c.mp3');
+  assert.deepEqual(sources, ['pyncmd', 'kuwo', 'migu']);
+  assert.equal(state.settings.enabledMusicSources, sources);
+});
+
+test('only the current unfinished request counts as in flight', () => {
+  const first = playbackRequestManager.createRequest(song(700008), true);
+  assert.equal(playbackRequestManager.isRequestInFlight(first), true);
+  playbackRequestManager.activateRequest(first);
+  assert.equal(playbackRequestManager.isRequestInFlight(first), true);
+  playbackRequestManager.completeRequest(first);
+  assert.equal(playbackRequestManager.isRequestInFlight(first), false);
+  const second = playbackRequestManager.createRequest(song(700009), true);
+  const third = playbackRequestManager.createRequest(song(700009), true);
+  assert.equal(playbackRequestManager.isRequestInFlight(second), false);
+  playbackRequestManager.failRequest(third);
+  assert.equal(playbackRequestManager.isRequestInFlight(third), false);
+});

@@ -1,7 +1,8 @@
 import { Howl } from 'howler';
 
 import type { SongResult } from '@/types/music';
-import { logTrack } from '@/utils/playbackLog';
+import { logPlayback, logTrack } from '@/utils/playbackLog';
+import { canRefreshPlaybackUrl } from '@/utils/playbackUrl';
 
 import { playbackMediaUrl } from '../../shared/localMedia';
 import { playbackSourceKey } from './playbackDecision';
@@ -65,7 +66,13 @@ class PreloadService {
 
     // 创建初始音频实例
     const loadedTrack = logTrack(song);
-    const sound = await this._createSound(song.playMusicUrl);
+    let sound: Howl;
+    try {
+      sound = await this._createSound(song.playMusicUrl);
+    } catch (error) {
+      await this.discardBrokenLocalCopy(song);
+      throw error;
+    }
     this.loadedTracks.set(sound, loadedTrack);
 
     // 检查时长
@@ -98,6 +105,23 @@ class PreloadService {
     }
 
     return sound;
+  }
+
+  /**
+   * 在线歌曲的本地缓存文件无法加载时作废它，重试会改用在线地址，
+   * 不会反复命中同一个坏文件。本地扫描的音乐只有这一份文件，不处理。
+   */
+  private async discardBrokenLocalCopy(song: SongResult): Promise<void> {
+    if (!song.playMusicUrl?.startsWith('local://') || !canRefreshPlaybackUrl(song)) return;
+    try {
+      const removed = await window.electron?.ipcRenderer.invoke('invalidate-cached-music', {
+        songId: Number(song.id),
+        source: song.source
+      });
+      if (removed) logPlayback('cache.discarded', { track: logTrack(song), reason: 'load-error' });
+    } catch {
+      // 作废失败不影响上层按原流程报错和重试
+    }
   }
 
   public getLoadedTrack(sound: Howl) {

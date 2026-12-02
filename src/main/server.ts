@@ -19,11 +19,14 @@ const store = new Store();
 // 设置音乐解析的处理程序
 ipcMain.handle('unblock-music', async (_event, id, songData, enabledSources) => {
   try {
-    const result = await unblockMusic(id, songData, 1, enabledSources as Platform[]);
-    return result;
+    return await unblockMusic(id, songData, undefined, enabledSources as Platform[]);
   } catch (error) {
     console.error('音乐解析失败:', error);
-    return { error: (error as Error).message || '未知错误' };
+    // 渲染进程据此区分“解析出错”与“没匹配到”，不再把错误对象当作空结果。
+    return {
+      error: (error as Error).message || '未知错误',
+      attempts: (error as { attempts?: number }).attempts
+    };
   }
 });
 

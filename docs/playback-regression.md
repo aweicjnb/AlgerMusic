@@ -15,7 +15,9 @@ npm run test:playback
 npm run test:app -- "D:\algerMusic\AlgerMusic-visualizers-test\AlgerMusicPlayer.exe"
 ```
 
-整机测试使用同一个 EXE、临时用户数据、本机生成的 WAV 和本机 HTTP 服务；测试后退出测试进程并清理临时数据。覆盖实际播放/暂停、HTTP 503、延迟音源快速切歌、同一歌曲刷新 URL、加载中暂停、8.25 秒恢复、正常退出后的冷启动自动播放开/关、5 秒进度恢复，以及页面和歌词挂载。
+整机测试复用同一个 EXE。每次启动使用独立临时配置、日志、缓存和临时文件，自动分配回环调试端口、音乐 API 端口及模拟音源端口。测试进程默认静音，关闭全局快捷键和远程控制，结束后只清理自己的进程与数据。需要听测试音频时可传 `--audible`。覆盖播放/暂停、HTTP 503、延迟音源快速切歌、同一歌曲刷新 URL、加载中暂停、8.25 秒恢复、冷启动自动播放开/关和界面挂载。
+
+可以在日常播放器继续播放时跑测试。界面改动可用 `--renderer-file="D:\algerMusic\AlgerMusic\out\renderer\index.html"` 将构建结果加载到临时实例。主进程或 preload 改动则用对应版本的构建程序作为测试入口。替换正在运行的播放器文件等到下次正常退出后进行。
 
 歌词同步回归：
 
@@ -73,3 +75,22 @@ node scripts/generate-minion-environment.cjs "D:\algerMusic\AlgerMusic-visualize
 # 音源失败专项
 
 2026-11-17 新增音源缓存重试、无效备用地址与预加载 403 回归；随后补齐过期上下首重试、UI 点击参数隔离及真实联网音源检查。`--navigation-audit-output` 检查连续导航的归属，`--live-source-audit-output` 配合 `--live-tracks-file` 验证实际网络音频推进；默认完整回归仍使用本机音频。命令、正常用户配置的补充验证及边界见 [source-recovery.md](source-recovery.md)。
+
+2026-12-02 稳定性修复后：导航专项改为验证“上一首失败保留歌曲、索引停在失败歌曲”和“取不到音源直接跳下一首”，并在任何会刷新地址的重试前拦截官方地址、关闭解灰，避免假歌名访问真实音源后被磁盘缓存。联网专项可加 `--live-track-ids=1,2,3`、`--live-sources=kuwo,migu,kugou,pyncmd`、`--live-min-playing=N` 与 `--live-replay-cached`（等待第一首写入磁盘缓存后重播，断言路由为 disk-cache）；不加时保持原来的三首歌和旧音源组合。Windows 侧没有 node 时，可用固定入口的 exe 以 `ELECTRON_RUN_AS_NODE=1` 运行一个先删除该变量再 `require` 本脚本的包装文件，否则被测播放器也会进入 Node 模式。
+
+# 我的青春：答题卡歌词
+
+全屏歌词的动画菜单可手动选择「我的青春」。定稿答题卡保留红笔 0 分与左栏的原版作文，左下为课桌，中栏下方为书包，右侧为折纸条和带竖排课表的黑板。中、右栏的大字歌词逐字写在随手注记上方，允许遮住小字。字落下后留在纸面，满页后换页；回退进度按时间重建页面与墨迹。暂停和换页不调用音频播放方法。
+
+优先使用现有逐字时间，只有整句 LRC 时沿用现有估算。效果是字形逐个落墨。背景和歌词使用同一组 1800 × 1080 SVG 坐标，随窗口等比缩放，保持每页行数以及小字和插画的位置关系。React 在换页时切换墨迹节点；当前字的揭示由播放时间驱动，完成的字保持固定。插画和字体均随应用打包，字体许可和来源见 `src/renderer/folia/components/visualizer/exam/fonts/README.md`。
+
+```powershell
+node --experimental-strip-types --test tests/examLyrics.test.mjs
+node scripts/playback-smoke.cjs "D:\algerMusic\AlgerMusic-visualizers-test\AlgerMusicPlayer.exe" --exam-audit-output="D:\algerMusic\exam-lyrics-audit"
+```
+
+大小字共用本地圆珠笔手写字体 JasonHandwriting2，大字加入细微重描；原先 Long Cang 毛笔字和文楷已移除。纸面控制条使用浅底、深色按钮/时间与明显区分的进度轨道，覆盖歌曲封面主题色。
+
+专项覆盖菜单入口、本地字体和插画、作文与小字、0 分、实际媒体推进、暂停、前后拖动进度、满页续写和 1200/1800/3840 像素下的分页一致性。还用紫色封面主题验证进度轨道、已播填充、时间和顶部按钮的对比度。保存截图及 `exam-events.json`。使用脚本生成的音频和临时配置。
+
+开发验证可加 `--renderer-file="D:\algerMusic\AlgerMusic\out\renderer\index.html"`，让临时测试实例加载本次构建的界面，检查正在使用的固定运行时与新界面的兼容性；不会替换正在运行的用户实例。冷启动回归也会重载指定界面。此方式不等于新的安装包或不同 Electron 版本已完成验收。测试启动失败会进入清理流程，避免仅因 exe 启动被系统策略阻止就遗留 HTTP 服务进程。

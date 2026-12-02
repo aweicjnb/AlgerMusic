@@ -5,6 +5,7 @@ import axios from 'axios';
 import { app, ipcMain } from 'electron';
 import Store from 'electron-store';
 import * as fs from 'fs';
+import * as mm from 'music-metadata';
 import * as path from 'path';
 
 import { playbackErrorFields, playbackRequestIdField } from '../../shared/playbackLog';
@@ -36,6 +37,8 @@ type MusicCacheEntry = {
   playCount: number;
   title?: string;
   artist?: string;
+  /** 首次校验时读出的实际时长（秒），用于识别被缓存下来的试听片段 */
+  durationSeconds?: number;
 };
 
 type LyricCacheEntry = {
@@ -61,7 +64,11 @@ type ResolveMusicUrlPayload = {
   title?: string;
   artist?: string;
   requestId?: string;
+  /** 歌曲应有的时长（毫秒，网易云的 dt），用于拒绝试听片段或残缺文件 */
+  expectedDurationMs?: number;
 };
+
+type MusicLookupPayload = Pick<ResolveMusicUrlPayload, 'songId' | 'source' | 'expectedDurationMs'>;
 
 type ResolveMusicUrlResult = {
   url: string;
@@ -125,6 +132,10 @@ const AUDIO_EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
   'audio/ogg': '.ogg',
   'audio/webm': '.webm'
 };
+
+// 低于这个大小的“音频”几乎都是错误页或被截断的响应。
+const MIN_CACHED_AUDIO_BYTES = 64 * 1024;
+const NON_AUDIO_CONTENT_TYPE = /^\s*(text\/|application\/(json|xml|xhtml\+xml|problem\+json))/i;
 
 class DiskCacheManager {
   private metadataStore: Store<CacheStoreSchema>;
@@ -394,20 +405,17 @@ class DiskCacheManager {
   public getCacheConfig(): DiskCacheConfig {
     const configStore = getStore();
     const defaultDirectory = this.getDefaultCacheDirectory();
+    // electron-store 每次 get/set 都同步读写整个配置文件；这里在切歌热路径上，
+    // 只读一次，且仅在规范化结果与已保存值不同时才写回。
+    const stored = (configStore?.get('set') ?? {}) as Record<string, unknown>;
 
-    const enabled = Boolean(configStore?.get('set.enableDiskCache') ?? true);
-    const directory = this.normalizeCacheDirectory(
-      String(configStore?.get('set.diskCacheDir') ?? defaultDirectory)
-    );
+    const enabled = Boolean(stored.enableDiskCache ?? true);
+    const directory = this.normalizeCacheDirectory(String(stored.diskCacheDir || defaultDirectory));
 
-    const rawMaxSize = Number(
-      configStore?.get('set.diskCacheMaxSizeMB') ?? DEFAULT_CACHE_MAX_SIZE_MB
-    );
+    const rawMaxSize = Number(stored.diskCacheMaxSizeMB ?? DEFAULT_CACHE_MAX_SIZE_MB);
     const maxSizeMB = this.normalizeCacheSize(rawMaxSize);
 
-    const rawPolicy = String(
-      configStore?.get('set.diskCacheCleanupPolicy') ?? DEFAULT_CLEANUP_POLICY
-    );
+    const rawPolicy = String(stored.diskCacheCleanupPolicy || DEFAULT_CLEANUP_POLICY);
     const cleanupPolicy: CacheCleanupPolicy = rawPolicy === 'fifo' ? 'fifo' : 'lru';
 
     const normalizedConfig: DiskCacheConfig = {
@@ -417,7 +425,14 @@ class DiskCacheManager {
       cleanupPolicy
     };
 
-    this.saveConfig(normalizedConfig);
+    if (
+      stored.enableDiskCache !== enabled ||
+      stored.diskCacheDir !== directory ||
+      stored.diskCacheMaxSizeMB !== maxSizeMB ||
+      stored.diskCacheCleanupPolicy !== cleanupPolicy
+    ) {
+      this.saveConfig(normalizedConfig);
+    }
     return normalizedConfig;
   }
 
@@ -510,19 +525,29 @@ class DiskCacheManager {
     }
   }
 
+  // electron-store 每次 get 都会同步读取并解析整个 JSON（数百条缓存时约数百 KB），
+  // 切歌时又处在主进程热路径上，所以保留一份内存副本，写入时同步落盘。
+  // 返回浅拷贝，调用方修改后必须 set 才生效，与直接读文件时的语义一致。
+  private musicEntriesMemo: Record<string, MusicCacheEntry> | null = null;
+  private lyricEntriesMemo: Record<string, LyricCacheEntry> | null = null;
+
   private getMusicEntries(): Record<string, MusicCacheEntry> {
-    return this.metadataStore.get('musicEntries');
+    this.musicEntriesMemo ??= this.metadataStore.get('musicEntries') || {};
+    return { ...this.musicEntriesMemo };
   }
 
   private getLyricEntries(): Record<string, LyricCacheEntry> {
-    return this.metadataStore.get('lyricEntries');
+    this.lyricEntriesMemo ??= this.metadataStore.get('lyricEntries') || {};
+    return { ...this.lyricEntriesMemo };
   }
 
   private setMusicEntries(entries: Record<string, MusicCacheEntry>): void {
+    this.musicEntriesMemo = { ...entries };
     this.metadataStore.set('musicEntries', entries);
   }
 
   private setLyricEntries(entries: Record<string, LyricCacheEntry>): void {
+    this.lyricEntriesMemo = { ...entries };
     this.metadataStore.set('lyricEntries', entries);
   }
 
@@ -581,65 +606,47 @@ class DiskCacheManager {
     return '.mp3';
   }
 
+  /**
+   * 逐个核对缓存文件是否还在、大小是否变化。使用异步 stat，几百个文件也不会卡住主进程。
+   * 核对期间可能有新下载写入条目，所以最后基于最新条目只应用本次发现的变化。
+   */
   private async pruneMissingEntries(): Promise<void> {
-    let musicEntriesChanged = false;
-    const musicEntries = this.getMusicEntries();
-    const nextMusicEntries = { ...musicEntries };
-
-    for (const [key, entry] of Object.entries(musicEntries)) {
-      if (!fs.existsSync(entry.filePath)) {
-        delete nextMusicEntries[key];
-        musicEntriesChanged = true;
-        continue;
-      }
-
+    const statSize = async (filePath: string): Promise<number | null> => {
       try {
-        const currentSize = fs.statSync(entry.filePath).size;
-        if (currentSize !== entry.size) {
-          nextMusicEntries[key] = {
-            ...entry,
-            size: currentSize
-          };
-          musicEntriesChanged = true;
-        }
+        return (await fs.promises.stat(filePath)).size;
       } catch {
-        delete nextMusicEntries[key];
-        musicEntriesChanged = true;
+        return null;
       }
+    };
+
+    const musicChanges = new Map<string, { filePath: string; size: number | null }>();
+    for (const [key, entry] of Object.entries(this.getMusicEntries())) {
+      const size = await statSize(entry.filePath);
+      if (size !== entry.size) musicChanges.set(key, { filePath: entry.filePath, size });
+    }
+    if (musicChanges.size > 0) {
+      const latest = this.getMusicEntries();
+      for (const [key, { filePath, size }] of musicChanges) {
+        if (latest[key]?.filePath !== filePath) continue;
+        if (size === null) delete latest[key];
+        else latest[key] = { ...latest[key], size };
+      }
+      this.setMusicEntries(latest);
     }
 
-    if (musicEntriesChanged) {
-      this.setMusicEntries(nextMusicEntries);
+    const lyricChanges = new Map<string, { filePath: string; size: number | null }>();
+    for (const [key, entry] of Object.entries(this.getLyricEntries())) {
+      const size = await statSize(entry.filePath);
+      if (size !== entry.size) lyricChanges.set(key, { filePath: entry.filePath, size });
     }
-
-    let lyricEntriesChanged = false;
-    const lyricEntries = this.getLyricEntries();
-    const nextLyricEntries = { ...lyricEntries };
-
-    for (const [key, entry] of Object.entries(lyricEntries)) {
-      if (!fs.existsSync(entry.filePath)) {
-        delete nextLyricEntries[key];
-        lyricEntriesChanged = true;
-        continue;
+    if (lyricChanges.size > 0) {
+      const latest = this.getLyricEntries();
+      for (const [key, { filePath, size }] of lyricChanges) {
+        if (latest[key]?.filePath !== filePath) continue;
+        if (size === null) delete latest[key];
+        else latest[key] = { ...latest[key], size };
       }
-
-      try {
-        const currentSize = fs.statSync(entry.filePath).size;
-        if (currentSize !== entry.size) {
-          nextLyricEntries[key] = {
-            ...entry,
-            size: currentSize
-          };
-          lyricEntriesChanged = true;
-        }
-      } catch {
-        delete nextLyricEntries[key];
-        lyricEntriesChanged = true;
-      }
-    }
-
-    if (lyricEntriesChanged) {
-      this.setLyricEntries(nextLyricEntries);
+      this.setLyricEntries(latest);
     }
   }
 
@@ -756,24 +763,142 @@ class DiskCacheManager {
     this.setLyricEntries(entries);
   }
 
-  private async getCachedMusicUrl(payload: ResolveMusicUrlPayload) {
-    const key = this.buildMusicKey(payload.songId, payload.source);
-    const entries = this.getMusicEntries();
-    const entry = entries[key];
-    if (!entry) return { url: null, reason: 'no-entry' };
+  /**
+   * 早期不少歌曲对象缺少 source，网易云歌曲被记成 unknown；两种键指的是同一首歌。
+   */
+  private musicKeyCandidates(songId: number, source?: string): string[] {
+    const primary = this.buildMusicKey(songId, source);
+    if (source && source !== 'netease' && source !== 'unknown') return [primary];
+    return [
+      ...new Set([
+        primary,
+        this.buildMusicKey(songId, 'netease'),
+        this.buildMusicKey(songId, 'unknown')
+      ])
+    ];
+  }
 
+  private async readAudioDuration(filePath: string): Promise<number | undefined> {
+    try {
+      const metadata = await mm.parseFile(filePath, { duration: false, skipCovers: true });
+      const duration = metadata.format.duration;
+      return typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+        ? duration
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 实际时长不到应有时长的一半且相差超过 10 秒：多半是 30 秒试听片段或被截断的文件 */
+  private isTruncatedAudio(durationSeconds: number | undefined, expectedDurationMs?: number) {
+    const expected = Number(expectedDurationMs) / 1000;
+    if (!(expected > 0) || durationSeconds === undefined) return false;
+    return durationSeconds < expected * 0.5 && expected - durationSeconds > 10;
+  }
+
+  /**
+   * 校验一条缓存是否可用；不可用时删除并返回原因。
+   */
+  private async rejectUnusableMusicEntry(
+    key: string,
+    entry: MusicCacheEntry,
+    expectedDurationMs?: number
+  ): Promise<string | null> {
     if (!fs.existsSync(entry.filePath)) {
-      delete entries[key];
-      this.setMusicEntries(entries);
-      return { url: null, reason: 'file-missing' };
+      await this.removeEntry('music', key);
+      return 'file-missing';
     }
-
-    if (entry.urlHash !== this.buildUrlHash(payload.url)) {
-      return { url: null, reason: 'source-changed' };
+    if (entry.size < MIN_CACHED_AUDIO_BYTES) {
+      await this.removeEntry('music', key);
+      return 'invalid-size';
     }
+    if (!(Number(expectedDurationMs) > 0)) return null;
 
-    this.updateMusicAccess(key);
-    return { url: this.toLocalUrl(entry.filePath), reason: 'hit', fileBytes: entry.size };
+    let duration = entry.durationSeconds;
+    if (duration === undefined) {
+      duration = await this.readAudioDuration(entry.filePath);
+      const entries = this.getMusicEntries();
+      if (duration !== undefined && entries[key]?.filePath === entry.filePath) {
+        entries[key] = { ...entries[key], durationSeconds: duration };
+        this.setMusicEntries(entries);
+      }
+    }
+    if (this.isTruncatedAudio(duration, expectedDurationMs)) {
+      await this.removeEntry('music', key);
+      return 'truncated';
+    }
+    return null;
+  }
+
+  private async getCachedMusicUrl(payload: MusicLookupPayload): Promise<{
+    url: string | null;
+    reason: string;
+    fileBytes?: number;
+  }> {
+    // 同一首歌的音频内容不随地址变化；在线地址每次都带新的签名，
+    // 若按完整地址比对，缓存永远不会命中，还会在后台重复下载整首歌。
+    // 换音源时由 invalidateMusic() 主动作废。
+    let reason = 'no-entry';
+    for (const key of this.musicKeyCandidates(payload.songId, payload.source)) {
+      const entry = this.getMusicEntries()[key];
+      if (!entry) continue;
+      const problem = await this.rejectUnusableMusicEntry(key, entry, payload.expectedDurationMs);
+      if (problem) {
+        reason = problem;
+        continue;
+      }
+      this.updateMusicAccess(key);
+      return { url: this.toLocalUrl(entry.filePath), reason: 'hit', fileBytes: entry.size };
+    }
+    return { url: null, reason };
+  }
+
+  /**
+   * 只按歌曲查找已完整缓存的文件，不需要先拿到在线地址。
+   */
+  public async lookupMusicFile(
+    payload: MusicLookupPayload & { requestId?: string }
+  ): Promise<{ url: string | null }> {
+    const startedAt = performance.now();
+    const songId = Number(payload?.songId);
+    if (!Number.isSafeInteger(songId) || songId <= 0) return { url: null };
+
+    const result = this.getCacheConfig().enabled
+      ? await this.getCachedMusicUrl({
+          songId,
+          source: payload.source,
+          expectedDurationMs: payload.expectedDurationMs
+        })
+      : { url: null, reason: 'disabled' };
+    const requestId = playbackRequestIdField(payload.requestId);
+    if (requestId) {
+      writePlaybackLog('cache.lookup', {
+        requestId,
+        songId,
+        reason: result.reason,
+        hit: Boolean(result.url),
+        mediaKey: mediaSourceKey(result.url),
+        fileBytes: result.fileBytes,
+        elapsedMs: Math.round(performance.now() - startedAt)
+      });
+    }
+    return { url: result.url };
+  }
+
+  /**
+   * 用户手动换音源后作废这首歌的缓存，让新音源重新下载。
+   */
+  public async invalidateMusic(payload: { songId: number; source?: string }): Promise<boolean> {
+    const songId = Number(payload?.songId);
+    if (!Number.isSafeInteger(songId) || songId <= 0) return false;
+    let removed = false;
+    for (const key of this.musicKeyCandidates(songId, payload.source)) {
+      if (!this.getMusicEntries()[key]) continue;
+      await this.removeEntry('music', key);
+      removed = true;
+    }
+    return removed;
   }
 
   private async downloadAndCacheMusic(payload: ResolveMusicUrlPayload): Promise<void> {
@@ -789,14 +914,16 @@ class DiskCacheManager {
     const urlHash = this.buildUrlHash(payload.url);
     const musicDir = this.getMusicCacheDir(config.directory);
 
-    const existingEntry = this.getMusicEntries()[key];
+    // 已有完整文件就不再重复下载；换音源时由 invalidateMusic() 先删掉旧条目。
+    const knownEntries = this.getMusicEntries();
     if (
-      existingEntry &&
-      existingEntry.urlHash === urlHash &&
-      fs.existsSync(existingEntry.filePath)
+      this.musicKeyCandidates(payload.songId, payload.source).some(
+        (candidate) => knownEntries[candidate] && fs.existsSync(knownEntries[candidate].filePath)
+      )
     ) {
       return;
     }
+    const existingEntry = knownEntries[key];
 
     const tempFilePath = path.join(musicDir, `${key}_${Date.now()}.tmp`);
     let contentType: string | undefined;
@@ -818,15 +945,44 @@ class DiskCacheManager {
         typeof response.headers['content-type'] === 'string'
           ? response.headers['content-type']
           : undefined;
+      // 过期或被拒绝的地址有时返回 200 的网页/JSON 错误说明，不能当成音频缓存下来。
+      if (contentType && NON_AUDIO_CONTENT_TYPE.test(contentType)) {
+        response.data.destroy();
+        throw Object.assign(new Error('Unexpected content type'), {
+          code: 'UNEXPECTED_CONTENT_TYPE'
+        });
+      }
+      const contentEncoding = String(response.headers['content-encoding'] || 'identity');
+      const expectedBytes =
+        contentEncoding === 'identity' ? Number(response.headers['content-length']) : NaN;
       stage = 'write';
 
       const writer = fs.createWriteStream(tempFilePath);
       await new Promise<void>((resolve, reject) => {
         response.data.on('error', reject);
+        // 连接被提前关闭时流可能没有 error，只会 aborted/close，需一并视为失败。
+        response.data.on('aborted', () =>
+          reject(Object.assign(new Error('Download aborted'), { code: 'ECONNRESET' }))
+        );
         writer.on('error', reject);
         writer.on('finish', resolve);
         response.data.pipe(writer);
       });
+
+      stage = 'verify';
+      const writtenBytes = (await fs.promises.stat(tempFilePath)).size;
+      if (Number.isFinite(expectedBytes) && expectedBytes > 0 && writtenBytes !== expectedBytes) {
+        throw Object.assign(new Error('Incomplete download'), { code: 'INCOMPLETE_DOWNLOAD' });
+      }
+      if (writtenBytes < MIN_CACHED_AUDIO_BYTES) {
+        throw Object.assign(new Error('Downloaded file too small'), { code: 'FILE_TOO_SMALL' });
+      }
+      const durationSeconds = await this.readAudioDuration(tempFilePath);
+      if (this.isTruncatedAudio(durationSeconds, payload.expectedDurationMs)) {
+        throw Object.assign(new Error('Downloaded audio is a preview or truncated'), {
+          code: 'TRUNCATED_AUDIO'
+        });
+      }
 
       stage = 'finalize';
       const extension = this.resolveAudioExtension(payload.url, contentType);
@@ -861,7 +1017,8 @@ class DiskCacheManager {
         lastAccessAt: now,
         playCount: (existingEntry?.playCount || 0) + 1,
         title: payload.title,
-        artist: payload.artist
+        artist: payload.artist,
+        durationSeconds
       };
       this.setMusicEntries(entries);
 
@@ -968,8 +1125,7 @@ class DiskCacheManager {
       );
     }
 
-    await this.pruneMissingEntries();
-
+    // 只核对这首歌自己的文件；全量核对放在下载完成后的容量清理里异步进行。
     const cached = await this.getCachedMusicUrl(payload);
     if (cached.url) {
       return report(
@@ -1140,6 +1296,23 @@ export function initializeCacheManager(): void {
   ipcMain.handle('resolve-cached-music-url', async (_, payload: ResolveMusicUrlPayload) => {
     return await cacheManager.resolveMusicUrl(payload);
   });
+
+  ipcMain.handle(
+    'get-cached-music-file',
+    async (
+      _,
+      payload: { songId: number; source?: string; expectedDurationMs?: number; requestId?: string }
+    ) => {
+      return await cacheManager.lookupMusicFile(payload);
+    }
+  );
+
+  ipcMain.handle(
+    'invalidate-cached-music',
+    async (_, payload: { songId: number; source?: string }) => {
+      return await cacheManager.invalidateMusic(payload);
+    }
+  );
 
   ipcMain.handle('get-disk-cache-config', async () => {
     return cacheManager.getCacheConfig();

@@ -1,5 +1,9 @@
 <template>
-  <div class="play-bar" :class="{ 'dark-theme': isDarkMode }" ref="playBarRef">
+  <div
+    class="play-bar"
+    :class="{ 'dark-theme': isDarkMode, 'paper-surface': props.paperSurface }"
+    ref="playBarRef"
+  >
     <div class="container">
       <!-- 顶部进度条和时间 -->
       <div class="top-section">
@@ -89,9 +93,11 @@ import { secondToMinute } from '@/utils';
 const props = withDefaults(
   defineProps<{
     isDark: boolean;
+    paperSurface?: boolean;
   }>(),
   {
-    isDark: false
+    isDark: false,
+    paperSurface: false
   }
 );
 
@@ -247,6 +253,7 @@ const isDarkMode = computed(() => props.isDark);
 
 // 主题颜色应用函数
 const applyThemeColor = (colorValue: string) => {
+  if (props.paperSurface) colorValue = 'rgb(35, 57, 73)';
   if (!colorValue || !playBarRef.value) return;
 
   console.log('应用主题色:', colorValue);
@@ -316,21 +323,14 @@ const applyThemeColor = (colorValue: string) => {
 };
 
 // 监听主题色变化
-watch(
-  () => playerStore.playMusic.primaryColor,
-  (newVal) => {
-    if (newVal) {
-      applyThemeColor(newVal);
-    }
-  }
-);
+watch([() => playerStore.playMusic.primaryColor, () => props.paperSurface], ([newVal]) => {
+  applyThemeColor(newVal || 'rgb(115, 228, 154)');
+});
 
 onMounted(() => {
-  if (playerStore.playMusic?.primaryColor) {
-    setTimeout(() => {
-      applyThemeColor(playerStore.playMusic.primaryColor as string);
-    }, 50);
-  }
+  setTimeout(() => {
+    applyThemeColor(playerStore.playMusic?.primaryColor || 'rgb(115, 228, 154)');
+  }, 50);
 });
 </script>
 
@@ -580,6 +580,48 @@ onMounted(() => {
 
 .spacer {
   flex: 1;
+}
+
+.play-bar.paper-surface {
+  position: relative;
+  padding: 10px 18px;
+  background: rgba(255, 255, 252, 0.96);
+  border: 1px solid #b9c3c8;
+  border-radius: 16px;
+  box-shadow: 0 6px 22px rgb(20 36 46 / 0.18);
+  --text-color: #263b48;
+  --muted-color: #3e505b;
+  --track-color: #7f8d96;
+  --track-color-hover: #778893;
+  --button-bg: #e0e8ec;
+  --button-hover: #d0dde4;
+
+  .top-section {
+    margin-bottom: 6px;
+  }
+  .time-display {
+    color: #3e505b;
+    font-size: 13px;
+  }
+  .controls-section {
+    margin-bottom: 2px;
+  }
+  .bottom-section {
+    margin-top: 2px;
+  }
+  .control-btn {
+    color: #263b48;
+  }
+  .control-btn.play-btn {
+    color: #fff;
+  }
+  .progress-bar .progress-fill {
+    background: #233949;
+    box-shadow: none;
+  }
+  .volume-control {
+    color: #263b48;
+  }
 }
 
 .like-active {

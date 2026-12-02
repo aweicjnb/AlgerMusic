@@ -10,7 +10,7 @@ type StyleProfile = {
 };
 
 // Positive weights support the style; negative weights reserve it for a different atmosphere.
-const STYLE_PROFILES: Record<Exclude<FoliaStyle, 'minions'>, StyleProfile> = {
+const STYLE_PROFILES: Record<Exclude<FoliaStyle, 'minions' | 'exam'>, StyleProfile> = {
   fume: { moods: { reflective: 1, nostalgic: 0.55 }, themes: { growth: 0.8, memory: 0.7 } },
   classic: {
     moods: { gentle: 0.6, hopeful: 0.65, reflective: 0.4 },
@@ -81,7 +81,7 @@ const MAX_TIED_STYLES = 3;
 
 // Pace affinity and preferred energy (0..1). Audio refines atmosphere; it does not infer emotion.
 const RHYTHM_PROFILES: Record<
-  Exclude<FoliaStyle, 'minions'>,
+  Exclude<FoliaStyle, 'minions' | 'exam'>,
   { pace: [number, number, number]; energy: number }
 > = {
   fume: { pace: [0.4, 0.7, 0], energy: 0.5 },
@@ -130,7 +130,7 @@ export function matchLyricStyle(
     rhythm?.status === 'ready' && rhythm.bpm !== null && rhythm.confidence >= 0.62;
   const pace = rhythmApplied ? rhythmPace(rhythm.bpm!) : undefined;
   const ranked = FOLIA_STYLES.flatMap(({ value: style }) => {
-    if (style === 'minions') return [];
+    if (style === 'minions' || style === 'exam') return [];
     const profile = STYLE_PROFILES[style];
     const contributions = [
       ...moods.map(({ key, label, confidence }) => ({

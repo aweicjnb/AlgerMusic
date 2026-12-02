@@ -32,6 +32,8 @@
 
 日志继续使用原有异步写入队列，单条上限 4096 字节、待写上限 128 条、单文件上限 8MiB并保留上一份。新增记录不包含音源 URL、Cookie、歌词正文、录音或原始音频样本。
 
+正常播放的进度和缓冲量统一查看 `audio.clock-sample`。切歌时拿不到音源，`playback.failed` 的 `requested` 标记本次请求的歌曲，`elapsedMs` 包含音源解析耗时。用 `requestId` 可找到同一次请求的官方和备用音源结果。`playlist.advance-failed` 记录重试结束后的总尝试次数，以及歌单继续跳过还是停止。
+
 ## 验证命令
 
 ```powershell
@@ -42,5 +44,17 @@ node scripts/playback-smoke.cjs "D:\algerMusic\AlgerMusic-visualizers-test\Alger
 专项整机测试使用临时配置、本地 WAV 和实际媒体节点：故意让测试界面线程忙 1.4 秒，随后派发排队的 waiting/playing，验证能保留事件创建间隔、记录长任务与定时器延迟，不会因观测而重新播放/暂停/跳进度。还验证真实输出时钟、上下文状态、seek、暂停时无误报、正常恢复和日志限额。人为事件明确标为不可信并只留在隔离测试的 `diagnostics-events.json`，不写用户真实日志。
 
 API 单位与语义依据：[Web Audio AudioPlaybackStats](https://webaudio.github.io/web-audio-api/#audioplaybackstats)、[早期 Playout Statistics 提案](https://wicg.github.io/audio-context-playout-stats/)。
+
+## 追踪 Chromium 内部的播放状态
+
+后台专项可加 `--background-media-detail`。该选项只连隔离测试实例的调试端口，用 [Chromium Media 域](https://chromedevtools.github.io/devtools-protocol/tot/Media/) 采集创建/播放/暂停、管线状态、缓冲状态和可用的原因、解码器名称及错误类别。输出 `chromium-media.json`，最多保留 2048 条，断言失败时也保存。只保留选定字段，不记录媒体 URL、请求头或原始音频。
+
+```powershell
+node scripts/playback-smoke.cjs "D:\algerMusic\AlgerMusic-visualizers-test\AlgerMusicPlayer.exe" --background-audit-output="D:\algerMusic\media-tray-audit" --background-media-detail --background-sources=network --background-modes=foreground,tray --background-phase-ms=10000
+```
+
+对照 `background-events.json`（失败时为 `failed-events.json`）里的 `audio.clock-gap`、剩余缓冲、窗口/页面状态和 Chromium 的管线记录。Media 事件的近似墙钟 `eventEpochMsApprox` 由 Chromium 单调时钟标定，`receivedEpochMs` 则可能包含批量派发的延迟；测试会同时保存原始 Chromium 时间和标定范围。判断以内部事件顺序加上原生窗口与实际页面可见性为准，不能从一次“未复现”排除故障。
+
+已知输入等待的对照可在上述命令上加 `--simulate-input-wait` 并改用 `--background-modes=foreground --background-phase-ms=5000`。本机模拟音源延迟交付剩余内容，专项应记录 Chromium 停在启动阶段至少 6 秒，数据到齐后播放正常。这和后台途中出现媒体时钟落后是两种不同的证据。测量输出设备时需要能读取输出欠载统计，或另用操作系统跟踪；播放器时钟无法代替声卡事件。
 
 2026-11-13 本机验证：22 项纯规则/算法/诊断测试、专项实际程序测试和完整播放回归通过。模拟事件的创建间隔 1400ms、回调间隔仅 1ms，记录派发延迟约 1400ms、长任务约 1402ms及定时器迟到约 432ms；观测前后没有新增播放/暂停/seek请求。真实 getOutputTimestamp 可读；本机 Electron 的输出欠载统计 API 不可用，记录为 unavailable。证据在 `D:\algerMusic\stall-diagnostics-audit-20261113\diagnostics-events.json`。这些合成事件只用于验证日志能力，不代表用户真实故障的根因已经修复。

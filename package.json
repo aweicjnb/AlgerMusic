@@ -18,6 +18,8 @@
     "test:diagnostics": "node --experimental-strip-types --test tests/audioDiagnostics.test.mjs",
     "test:sources": "node --experimental-strip-types --test tests/sourceRecovery.test.mjs",
     "test:local-media": "node --experimental-strip-types --test tests/localMedia.test.mjs",
+    "test:exam": "node --experimental-strip-types --test tests/examLyrics.test.mjs",
+    "test:stability": "node --experimental-strip-types --test tests/playbackStability.test.mjs tests/diskCache.test.mjs",
     "test:app": "node scripts/playback-smoke.cjs",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "start": "electron-vite preview",

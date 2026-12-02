@@ -29,12 +29,19 @@ import {
   logTrack,
   playbackErrorFields
 } from '@/utils/playbackLog';
+import { canRefreshPlaybackUrl, ONLINE_URL_TTL_MS } from '@/utils/playbackUrl';
 
 import { usePlayHistoryStore } from './playHistory';
 
 const { message } = createDiscreteApi(['message']);
 type PlaybackTrigger =
-  'request' | 'startup' | 'play-error' | 'start-timeout' | 'source-recovery' | 'playlist-retry';
+  | 'request'
+  | 'startup'
+  | 'play-error'
+  | 'start-timeout'
+  | 'source-recovery'
+  | 'playlist-next'
+  | 'playlist-retry';
 interface PlaybackOrigin {
   parentRequestId?: string;
   parentAudioAttempt?: number;
@@ -283,8 +290,8 @@ export const usePlayerCoreStore = defineStore(
           console.log(
             `播放失败，尝试刷新URL并重新播放 (重试 ${checkPlaybackRetryCount}/${MAX_CHECKPLAYBACK_RETRIES})`
           );
-          // 本地音乐不需要刷新 URL
-          if (!playMusic.value.playMusicUrl?.startsWith('local://')) {
+          // 本地扫描的音乐只能播放原文件；在线歌曲（含已缓存的）重新获取地址
+          if (canRefreshPlaybackUrl(playMusic.value)) {
             playMusic.value.playMusicUrl = undefined;
           }
           const refreshedSong = { ...song, isFirstPlay: true };
@@ -376,8 +383,8 @@ export const usePlayerCoreStore = defineStore(
             `${timeout}ms后歌曲未真正播放，尝试重新获取URL (重试 ${checkPlaybackRetryCount}/${MAX_CHECKPLAYBACK_RETRIES})`
           );
 
-          // 本地音乐不需要刷新 URL
-          if (!playMusic.value.playMusicUrl?.startsWith('local://')) {
+          // 本地扫描的音乐只能播放原文件；在线歌曲（含已缓存的）重新获取地址
+          if (canRefreshPlaybackUrl(playMusic.value)) {
             playMusic.value.playMusicUrl = undefined;
           }
           (async () => {
@@ -393,15 +400,70 @@ export const usePlayerCoreStore = defineStore(
       }, timeout);
     };
 
+    // 同一首歌仍在解析或加载时再次请求（连点、连按上一首），沿用进行中的请求，
+    // 不再取消一个可能马上就要成功的解析，也不重复请求音源。
+    let inFlightPlayback: {
+      key: string;
+      requestId: string;
+      inputUrl?: string;
+      wantsPlay: boolean;
+      promise: Promise<boolean>;
+    } | null = null;
+    const playbackKey = (music: SongResult) => `${music.source ?? ''}:${music.id}`;
+
     /**
      * 核心播放处理函数
      */
-    const handlePlayMusic = async (
+    const handlePlayMusic = (
       music: SongResult,
       shouldPlay = true,
       trigger: PlaybackTrigger = 'request',
       origin?: PlaybackOrigin
-    ) => {
+    ): Promise<boolean> => {
+      const pending = inFlightPlayback;
+      if (
+        pending &&
+        shouldPlay &&
+        pending.wantsPlay &&
+        (trigger === 'request' || trigger === 'playlist-next') &&
+        pending.key === playbackKey(music) &&
+        (!music.playMusicUrl || music.playMusicUrl === pending.inputUrl) &&
+        playbackRequestManager.isRequestInFlight(pending.requestId)
+      ) {
+        logPlayback('playback.request-joined', {
+          requestId: pending.requestId,
+          trigger,
+          requested: logTrack(music)
+        });
+        return pending.promise;
+      }
+
+      const promise = startPlayMusic(music, shouldPlay, trigger, origin);
+      // startPlayMusic 在第一个 await 之前同步创建请求，这里拿到的就是本次请求。
+      const requestId = playbackRequestManager.getCurrentRequestId();
+      if (requestId) {
+        const entry = {
+          key: playbackKey(music),
+          requestId,
+          inputUrl: music.playMusicUrl,
+          wantsPlay: shouldPlay,
+          promise
+        };
+        inFlightPlayback = entry;
+        const release = () => {
+          if (inFlightPlayback === entry) inFlightPlayback = null;
+        };
+        promise.then(release, release);
+      }
+      return promise;
+    };
+
+    const startPlayMusic = async (
+      music: SongResult,
+      shouldPlay: boolean,
+      trigger: PlaybackTrigger,
+      origin?: PlaybackOrigin
+    ): Promise<boolean> => {
       // 如果是新歌曲，重置已尝试的音源和重试计数
       if (music.id !== playMusic.value.id) {
         SongSourceConfigManager.clearTriedSources(music.id);
@@ -411,14 +473,15 @@ export const usePlayerCoreStore = defineStore(
       // 创建新的播放请求并取消之前的所有请求
       const requestStartedAt = performance.now();
       const previousRequestId = playbackRequestManager.getCurrentRequestId();
-      const requestId = playbackRequestManager.createRequest(music, trigger === 'request');
+      const retrySourceFailures = trigger === 'request' || trigger === 'playlist-next';
+      const requestId = playbackRequestManager.createRequest(music, retrySourceFailures);
       clearPlaybackCheck?.();
       const requested = logTrack(music);
       const requestLog = {
         requestId,
         trigger,
         requested,
-        retrySourceFailures: trigger === 'request',
+        retrySourceFailures,
         ...origin
       };
       const requestState = () => ({
@@ -550,6 +613,15 @@ export const usePlayerCoreStore = defineStore(
         playMusic.value.playLoading = true;
         playMusicUrl.value = updatedPlayMusic.playMusicUrl as string;
         music.playMusicUrl = updatedPlayMusic.playMusicUrl as string;
+        if (!playMusicUrl.value) {
+          logPlayback('playback.failed', { ...requestState(), stage: 'missing-source' });
+          failPlayback('missing-source', requestId);
+          playbackRequestManager.failRequest(requestId);
+          if (trigger !== 'playlist-next' && trigger !== 'playlist-retry') {
+            message.error(i18n.global.t('player.sourceUnavailable'));
+          }
+          return false;
+        }
         logPlayback('playback.source-resolved', {
           ...requestState(),
           selected: logTrack(updatedPlayMusic),
@@ -912,10 +984,21 @@ export const usePlayerCoreStore = defineStore(
           const newUrl = res.data.data.url;
           console.log(`解析成功，获取新URL: ${newUrl.substring(0, 50)}...`);
 
+          // 换了音源，旧的本地缓存不再代表用户想听的版本
+          try {
+            await window.electron?.ipcRenderer.invoke('invalidate-cached-music', {
+              songId: numericId,
+              source: currentSong.source
+            });
+          } catch (error) {
+            console.warn('清除旧的音频缓存失败:', error);
+          }
+
           const updatedMusic = {
             ...currentSong,
             playMusicUrl: newUrl,
-            expiredAt: Date.now() + 1800000
+            createdAt: Date.now(),
+            expiredAt: Date.now() + ONLINE_URL_TTL_MS
           };
 
           await handlePlayMusic(updatedMusic, true);

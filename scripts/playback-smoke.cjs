@@ -3,10 +3,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
+
+const { createMediaObserver } = require('./playback-media-observer.cjs');
 
 const executable = process.argv[2] || process.env.ALGER_TEST_EXE;
 if (!executable || !fs.existsSync(executable)) {
@@ -14,12 +17,20 @@ if (!executable || !fs.existsSync(executable)) {
   process.exit(2);
 }
 
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'alger-playback-smoke-'));
 const benchmark = process.argv.includes('--benchmark');
-const debugPort = 9236;
+const examAudit = process.argv.some((arg) => arg.startsWith('--exam-audit-output='));
+const backgroundAudit = process.argv.some((arg) => arg.startsWith('--background-audit-output='));
+const mediaDetail = process.argv.includes('--background-media-detail');
+const simulateInputWait = process.argv.includes('--simulate-input-wait');
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sampleRate = 8000;
-const durationSeconds = benchmark ? 180 : 20;
+const durationSeconds = benchmark ? 180 : examAudit ? 120 : 20;
+const rendererFile = process.argv
+  .find((arg) => arg.startsWith('--renderer-file='))
+  ?.slice('--renderer-file='.length);
+if (rendererFile && !fs.existsSync(rendererFile))
+  throw new Error('Test renderer file does not exist');
+const rendererUrl = rendererFile ? pathToFileURL(path.resolve(rendererFile)).href : undefined;
 const realAudioFile = process.argv
   .find((arg) => arg.startsWith('--real-audio-file='))
   ?.slice('--real-audio-file='.length);
@@ -108,7 +119,8 @@ const server = http.createServer((request, response) => {
     return;
   }
   if (
-    !['/song.wav', '/slow.wav', '/real.mp3'].includes(route) ||
+    !['/song.wav', '/slow.wav', '/real.mp3', '/input-wait.wav'].includes(route) ||
+    (route === '/input-wait.wav' && !simulateInputWait) ||
     (route === '/real.mp3' && !realAudio)
   ) {
     response.writeHead(404).end();
@@ -126,6 +138,21 @@ const server = http.createServer((request, response) => {
     'Access-Control-Allow-Origin': '*'
   };
   if (match) headers['Content-Range'] = `bytes ${start}-${end}/${audio.length}`;
+  if (route === '/input-wait.wav') {
+    const boundary = 44 + sampleRate * 2 * 5;
+    response.writeHead(match ? 206 : 200, headers);
+    if (end < boundary) {
+      response.end(audio.subarray(start, end + 1));
+      return;
+    }
+    if (start < boundary) response.write(audio.subarray(start, boundary));
+    const timer = setTimeout(
+      () => response.end(audio.subarray(Math.max(start, boundary), end + 1)),
+      8500
+    );
+    response.once('close', () => clearTimeout(timer));
+    return;
+  }
   const send = () => {
     if (response.destroyed) return;
     response.writeHead(match ? 206 : 200, headers);
@@ -135,49 +162,149 @@ const server = http.createServer((request, response) => {
   else send();
 });
 
-async function main() {
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const audioUrl = `http://127.0.0.1:${server.address().port}/song.wav`;
-  let app = spawn(
-    executable,
-    [`--user-data-dir=${profile}`, `--remote-debugging-port=${debugPort}`],
-    {
-      windowsHide: true,
-      stdio: 'ignore'
-    }
+function listenOnLoopback(listener) {
+  return new Promise((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', () => {
+      listener.removeListener('error', reject);
+      resolve(listener.address().port);
+    });
+  });
+}
+
+async function seedTestProfile(profile) {
+  const probe = net.createServer();
+  const musicApiPort = await listenOnLoopback(probe);
+  await new Promise((resolve, reject) =>
+    probe.close((error) => (error ? reject(error) : resolve()))
   );
+  const defaults = require('../src/main/set.json');
+  const shortcuts = Object.fromEntries(
+    [
+      'togglePlay',
+      'prevPlay',
+      'nextPlay',
+      'volumeUp',
+      'volumeDown',
+      'toggleFavorite',
+      'toggleWindow'
+    ].map((action) => [action, { enabled: false, scope: 'app' }])
+  );
+  const temp = path.join(profile, 'temp');
+  fs.mkdirSync(temp);
+  fs.writeFileSync(
+    path.join(profile, 'config.json'),
+    JSON.stringify({
+      set: { ...defaults, musicApiPort, downloadPath: path.join(profile, 'downloads') },
+      shortcuts,
+      remoteControl: { enabled: false, port: 31888, allowedIps: [] }
+    })
+  );
+  return temp;
+}
+
+async function main() {
+  const tempRoot = fs.realpathSync(os.tmpdir());
+  const profile = fs.mkdtempSync(path.join(tempRoot, 'alger-playback-smoke-'));
+  const debugInfo = path.join(profile, 'DevToolsActivePort');
+  const logFile = path.join(profile, 'logs', 'playback.log');
+  let app;
   let socket;
-  try {
-    let target;
-    for (let i = 0; i < 90; i++) {
+  let launchError;
+  let mediaAudit;
+  let logStart = 0;
+  const launch = (temp) => {
+    fs.rmSync(debugInfo, { force: true });
+    // A restart keeps the isolated profile, so ignore the previous process's API-ready record.
+    logStart = fs.statSync(logFile, { throwIfNoEntry: false })?.size ?? 0;
+    const child = spawn(
+      executable,
+      [
+        `--user-data-dir=${profile}`,
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-debugging-port=0',
+        '--disable-features=HardwareMediaKeyHandling',
+        ...(process.argv.includes('--audible') ? [] : ['--mute-audio']),
+        ...(backgroundAudit ? [] : ['--disable-backgrounding-occluded-windows'])
+      ],
+      {
+        windowsHide: true,
+        stdio: 'ignore',
+        env: { ...process.env, TEMP: temp, TMP: temp, TMPDIR: temp }
+      }
+    );
+    launchError = undefined;
+    child.once('error', (error) => {
+      launchError = error;
+    });
+    return child;
+  };
+  const waitForDebugTarget = async () => {
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      if (launchError) throw launchError;
+      if (app.exitCode !== null || app.signalCode !== null)
+        throw new Error('Test player exited before startup');
       try {
-        const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        target = (await response.json()).find(
+        const port = Number(fs.readFileSync(debugInfo, 'utf8').split(/\r?\n/)[0]);
+        if (!Number.isInteger(port) || port < 1 || port > 65535)
+          throw new Error('Invalid debug port');
+        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          signal: AbortSignal.timeout(2000)
+        });
+        const target = (await response.json()).find(
           (item) => item.type === 'page' && item.webSocketDebuggerUrl
         );
-        if (target) break;
+        if (target) {
+          const endpoint = new URL(target.webSocketDebuggerUrl);
+          if (endpoint.hostname === '127.0.0.1' && Number(endpoint.port) === port) {
+            return { target, port };
+          }
+        }
       } catch {
-        // The debug endpoint may not be ready during startup.
+        // Chromium writes the assigned port into this instance's profile after binding.
       }
-      await delay(500);
+      await delay(200);
     }
-    assert.ok(target, 'Electron debug page is available');
-    socket = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      socket.addEventListener('open', resolve, { once: true });
-      socket.addEventListener('error', reject, { once: true });
-    });
+    throw new Error('Timed out waiting for this test profile’s Electron debug page');
+  };
+  const waitForMusicApi = async () => {
+    const deadline = Date.now() + 16000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(logFile)) {
+        const log = fs.readFileSync(logFile);
+        for (const line of log
+          .subarray(log.length < logStart ? 0 : logStart)
+          .toString()
+          .split('\n')) {
+          let entry;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (entry.event === 'music-api.ready') return entry.data.port;
+        }
+      }
+      await delay(100);
+    }
+    throw new Error('Timed out waiting for the test profile’s music API');
+  };
+  try {
+    const fixturePort = await listenOnLoopback(server);
+    const audioUrl = `http://127.0.0.1:${fixturePort}/song.wav`;
+    const temp = await seedTestProfile(profile);
     let nextId = 0;
     const pending = new Map();
     const onMessage = (event) => {
       const message = JSON.parse(event.data);
+      if (mediaAudit) mediaAudit.observer.handle(message);
       const task = pending.get(message.id);
       if (!task) return;
       pending.delete(message.id);
       if (message.error) task.reject(new Error(message.error.message));
       else task.resolve(message.result);
     };
-    socket.addEventListener('message', onMessage);
     const call = (method, params) =>
       new Promise((resolve, reject) => {
         const id = ++nextId;
@@ -198,10 +325,47 @@ async function main() {
     const waitFor = async (expression, description, timeoutMs = 16000) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        if (await evaluate(expression)) return;
+        try {
+          if (await evaluate(expression)) return;
+        } catch (error) {
+          if (!/execution context was destroyed|cannot find context/i.test(error.message))
+            throw error;
+        }
         await delay(200);
       }
       throw new Error(`Timed out: ${description}`);
+    };
+    let musicApiPort;
+    const startApp = async () => {
+      app = launch(temp);
+      const { target, port } = await waitForDebugTarget();
+      socket = new WebSocket(target.webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        socket.addEventListener('open', resolve, { once: true });
+        socket.addEventListener('error', reject, { once: true });
+      });
+      socket.addEventListener('message', onMessage);
+      await call('Runtime.enable', {});
+      if (rendererUrl) await call('Page.navigate', { url: rendererUrl });
+      const isRequestedRenderer = rendererUrl
+        ? `location.href.split('#')[0]===${JSON.stringify(rendererUrl)}&&`
+        : '';
+      await waitFor(
+        `${isRequestedRenderer}Boolean(document.querySelector('#app')?.__vue_app__?._context)`,
+        'test renderer mounted'
+      );
+      musicApiPort = await waitForMusicApi();
+      assert.equal(
+        await evaluate(
+          `window.electron.ipcRenderer.sendSync('get-store-value','set').musicApiPort`
+        ),
+        musicApiPort,
+        'The renderer is configured for the test profile’s API'
+      );
+      assert.ok(musicApiPort !== 30488 && new Set([fixturePort, port, musicApiPort]).size === 3);
+      console.log(
+        `ISOLATED pid=${app.pid} debug=${port} music-api=${musicApiPort} fixture=${fixturePort}`
+      );
     };
     const restart = async () => {
       const exited = new Promise((resolve) => app.once('exit', resolve));
@@ -213,46 +377,9 @@ async function main() {
         })
       ]);
       socket.close();
-      await delay(500);
-      app = spawn(
-        executable,
-        [`--user-data-dir=${profile}`, `--remote-debugging-port=${debugPort}`],
-        { windowsHide: true, stdio: 'ignore' }
-      );
-      let nextTarget;
-      for (let i = 0; i < 90; i++) {
-        try {
-          const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-          nextTarget = (await response.json()).find(
-            (item) => item.type === 'page' && item.webSocketDebuggerUrl
-          );
-          if (nextTarget) break;
-        } catch {
-          // Wait for the restarted process to expose its debug endpoint.
-        }
-        await delay(300);
-      }
-      assert.ok(nextTarget, 'Restarted app debug target');
-      socket = new WebSocket(nextTarget.webSocketDebuggerUrl);
-      await new Promise((resolve, reject) => {
-        socket.addEventListener('open', resolve, { once: true });
-        socket.addEventListener('error', reject, { once: true });
-      });
-      socket.addEventListener('message', onMessage);
-      await call('Runtime.enable', {});
-      await waitFor(
-        `Boolean(document.querySelector('#app')?.__vue_app__?._context)`,
-        'app restarted'
-      );
+      await startApp();
     };
-    await call('Runtime.enable', {});
-    let ready = false;
-    for (let i = 0; i < 80; i++) {
-      ready = await evaluate(`Boolean(document.querySelector('#app')?.__vue_app__?._context)`);
-      if (ready) break;
-      await delay(500);
-    }
-    assert.ok(ready, 'Vue app mounted');
+    await startApp();
     if (process.argv.includes('--generate-environment')) {
       const project = path.resolve(__dirname, '..');
       const threeUrl = pathToFileURL(
@@ -293,6 +420,305 @@ async function main() {
       return;
     }
     const core = `Reflect.ownKeys(document.querySelector('#app').__vue_app__._context.provides).map(k=>document.querySelector('#app').__vue_app__._context.provides[k]).find(v=>v?._s instanceof Map)._s.get('playerCore')`;
+    const examAuditArg = process.argv.find((arg) => arg.startsWith('--exam-audit-output='));
+    if (examAuditArg) {
+      const auditDir = examAuditArg.slice('--exam-audit-output='.length);
+      fs.mkdirSync(auditDir, { recursive: true });
+      const settings = core.replace("get('playerCore')", "get('settings')");
+      await call('Emulation.setDeviceMetricsOverride', {
+        width: 1800,
+        height: 1050,
+        deviceScaleFactor: 1,
+        mobile: false
+      });
+      await evaluate(`(${settings}).setShowUpdateModal(false)`);
+      await evaluate(
+        `(()=>{const original=AudioContext.prototype.createMediaElementSource;AudioContext.prototype.createMediaElementSource=function(media){globalThis.__examMedia=media;return original.call(this,media)}})()`
+      );
+      const text = [
+        '晚风翻过那页纸',
+        '我们走了很远',
+        '才走出那个夏天',
+        '愿我们奔向明天',
+        '青春里的风吹过了整个夏天',
+        '我们还有很多很多个明天'.repeat(12),
+        'Hello summer, e\u0301 👨‍👩‍👧‍👦'
+      ];
+      const lrcArray = text.map((text, i) => ({
+        text,
+        startTime: (2 + i * 5) * 1000,
+        duration: 4500,
+        words: Array.from(text).map((char, index, all) => ({
+          text: char,
+          startTime: (2 + i * 5 + (index * 4.4) / all.length) * 1000,
+          duration: 4400 / all.length
+        }))
+      }));
+      const song = {
+        id: 989100,
+        name: '青春答题卡预览',
+        source: 'netease',
+        playMusicUrl: audioUrl,
+        backgroundColor: '#222222',
+        primaryColor: '#eeeeee',
+        ar: [],
+        al: { name: '' },
+        lyric: {
+          loadState: 'ready',
+          lrcArray,
+          lrcTimeArray: lrcArray.map((l) => l.startTime / 1000),
+          hasWordByWord: true
+        }
+      };
+      assert.equal(await evaluate(`(${core}).handlePlayMusic(${JSON.stringify(song)},true)`), true);
+      await evaluate(`(${core}).setMusicFull(true)`);
+      await waitFor(
+        `!!document.querySelector('.control-btn[title="歌词动画"]')`,
+        'animation selector'
+      );
+      await evaluate(`document.querySelector('.control-btn[title="歌词动画"]').click()`);
+      await waitFor(
+        `[...document.querySelectorAll('.folia-style-item')].some(el=>el.querySelector('.folia-style-name')?.textContent.trim()==='我的青春')`,
+        'exam menu item'
+      );
+      await evaluate(
+        `[...document.querySelectorAll('.folia-style-item')].find(el=>el.querySelector('.folia-style-name')?.textContent.trim()==='我的青春').click()`
+      );
+      await waitFor(
+        `document.querySelector('.exam-stage')?.dataset.examFonts==='ready'`,
+        'embedded handwriting fonts',
+        30000
+      );
+      assert.equal(await evaluate(`document.querySelector('[data-exam-score]').textContent`), '0');
+      assert.equal(
+        await evaluate(`document.querySelector('.exam-paper').textContent.includes('偏题')`),
+        false
+      );
+      const paper = await evaluate(
+        `(async()=>{
+          const sheet=document.querySelector('[data-exam-background]');
+          const drawings=await Promise.all([...sheet.querySelectorAll('[data-exam-drawing]')].map(async el=>{
+            const image=new Image();
+            image.src=el.querySelector('image').getAttribute('href');
+            await image.decode();
+            return {name:el.dataset.examDrawing,x:Number(el.getAttribute('x')),width:Number(el.getAttribute('width'))};
+          }));
+          return {essay:sheet.querySelector('[data-exam-essay]').textContent,
+            notes:[...sheet.querySelectorAll('[data-exam-note]')].map(el=>el.textContent),
+            timetable:sheet.querySelector('[data-exam-timetable]').textContent,
+            drawings};
+        })()`
+      );
+      assert.ok(paper.essay.startsWith('那时候，夏天是从教室最后一排的风扇声里开始的。'));
+      assert.ok(paper.essay.endsWith('有些再普通不过的下午，以后再也不会有了。'));
+      assert.equal(paper.timetable, '语数数物化生英英');
+      assert.deepEqual(paper.notes, [
+        '放学等我。',
+        '笔先借你，明天还我。',
+        '后面那题，我也没写完。',
+        '把这首歌，写进青春里。',
+        '好记性不如烂笔头',
+        '乾坤未定，你我皆是黑马！',
+        '高考加油',
+        '这次我也考砸了'
+      ]);
+      assert.deepEqual(
+        paper.drawings.map(({ name }) => name),
+        ['desk', 'schoolbag', 'blackboard', 'folded-note']
+      );
+      assert.ok(paper.drawings[0].x < 621 && paper.drawings[0].width === 288);
+      assert.ok(paper.drawings[1].x > 621 && paper.drawings[1].x < 1193);
+      await evaluate(`(${core}).playMusic.primaryColor='rgb(61, 49, 147)'`);
+      await delay(120);
+      const paperControls = await evaluate(
+        `(()=>{const root=document.querySelector('.folia-controls .play-bar');const read=selector=>getComputedStyle(root.querySelector(selector));return{paper:root.classList.contains('paper-surface'),track:read('.progress-track').backgroundColor,fill:read('.progress-fill').backgroundColor,text:read('.time-display').color,button:read('.play-btn').color,topButton:getComputedStyle(document.querySelector('.control-right .control-btn i')).color}})()`
+      );
+      const contrast = (a, b) => {
+        const luminance = (c) => {
+          const rgb = c
+            .match(/[\d.]+/g)
+            .slice(0, 3)
+            .map(Number)
+            .map((v) => {
+              v /= 255;
+              return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+            });
+          return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+        };
+        const x = luminance(a),
+          y = luminance(b);
+        return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+      };
+      assert.equal(paperControls.paper, true);
+      assert.ok(
+        contrast(paperControls.track, 'rgb(255,255,252)') >= 3,
+        'Progress rail contrasts with the paper'
+      );
+      assert.ok(
+        contrast(paperControls.fill, paperControls.track) >= 3,
+        'Elapsed and remaining progress are distinguishable'
+      );
+      assert.ok(
+        contrast(paperControls.text, 'rgb(255,255,252)') >= 4.5,
+        'Time labels are readable'
+      );
+      assert.ok(
+        contrast(paperControls.topButton, 'rgb(255,255,252)') >= 4.5,
+        'Top controls are readable'
+      );
+      const positionBefore = await evaluate(`__examMedia.currentTime`);
+      await delay(3500);
+      assert.ok(
+        (await evaluate(`__examMedia.currentTime`)) > positionBefore + 3,
+        'Actual audio advances with the new visualizer'
+      );
+      await evaluate(`(${core}).handlePause()`);
+      const seek = async (seconds) => {
+        await evaluate(
+          `(()=>{const bar=document.querySelector('.folia-controls .progress-bar');const rect=bar.getBoundingClientRect();bar.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:rect.left+rect.width*${seconds}/120}))})()`
+        );
+        await delay(250);
+        const actual = await evaluate(`__examMedia.currentTime`);
+        assert.ok(Math.abs(actual - seconds) < 0.2, `Seek reached ${seconds}s, actual ${actual}`);
+      };
+      await seek(1);
+      assert.equal(
+        await evaluate(`Number(document.querySelector('[data-exam-ink]').dataset.writtenCount)`),
+        0
+      );
+      await seek(16.6);
+      assert.equal(await evaluate(`document.querySelector('.exam-stage').dataset.examPage`), '0');
+      const firstPageLength = text.slice(0, 3).join('').length;
+      assert.equal(
+        await evaluate(`Number(document.querySelector('[data-exam-ink]').dataset.writtenCount)`),
+        firstPageLength
+      );
+      await seek(28);
+      assert.ok(
+        Number(await evaluate(`document.querySelector('.exam-stage').dataset.examPage`)) > 0
+      );
+      await seek(1);
+      assert.equal(await evaluate(`document.querySelector('.exam-stage').dataset.examPage`), '0');
+      assert.equal(
+        await evaluate(`Number(document.querySelector('[data-exam-ink]').dataset.writtenCount)`),
+        0
+      );
+      await seek(16.6);
+      const paused = await evaluate(`document.querySelector('[data-exam-ink]').innerHTML`);
+      await delay(500);
+      assert.equal(
+        await evaluate(`document.querySelector('[data-exam-ink]').innerHTML`),
+        paused,
+        'Paused ink remains fixed'
+      );
+      const measurements = [];
+      for (const [width, height] of [
+        [1800, 1050],
+        [1200, 800],
+        [3840, 2160]
+      ]) {
+        await call('Emulation.setDeviceMetricsOverride', {
+          width,
+          height,
+          deviceScaleFactor: 1,
+          mobile: false
+        });
+        await delay(450);
+        await seek(16.6);
+        await evaluate(
+          `document.querySelector('#drawer-target').dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:500,clientY:400}))`
+        );
+        await waitFor(
+          `getComputedStyle(document.querySelector('.folia-controls')).opacity==='1'`,
+          'playback controls fully visible before the screenshot'
+        );
+        const metrics = await evaluate(
+          `(()=>{const svg=document.querySelector('.exam-paper');const bounds=svg.getBoundingClientRect();const ink=document.querySelector('[data-exam-ink]');return {viewBox:svg.getAttribute('viewBox'),left:bounds.left,top:bounds.top,right:bounds.right,bottom:bounds.bottom,page:document.querySelector('.exam-stage').dataset.examPage,written:Number(ink.dataset.writtenCount)}})()`
+        );
+        assert.equal(metrics.viewBox, '0 0 1800 1080');
+        assert.equal(metrics.page, '0');
+        assert.equal(metrics.written, firstPageLength);
+        assert.ok(
+          metrics.left >= 0 &&
+            metrics.top >= 0 &&
+            metrics.right <= width + 1 &&
+            metrics.bottom <= height + 1
+        );
+        const shot = await call('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(
+          path.join(auditDir, `exam-${width}.png`),
+          Buffer.from(shot.data, 'base64')
+        );
+        if (width === 1800) {
+          await waitFor(
+            `getComputedStyle(document.querySelector('.folia-controls')).opacity==='0'`,
+            'playback controls dismissed for the paper preview'
+          );
+          const paperShot = await call('Page.captureScreenshot', { format: 'png' });
+          fs.writeFileSync(
+            path.join(auditDir, 'exam-paper.png'),
+            Buffer.from(paperShot.data, 'base64')
+          );
+        }
+        measurements.push({ width, height, ...metrics });
+      }
+      await evaluate(`document.querySelector('.control-btn[title="歌词动画"]').click()`);
+      await waitFor(`!!document.querySelector('.folia-style-item')`, 'animation menu after paper');
+      await evaluate(
+        `[...document.querySelectorAll('.folia-style-item')].find(el=>el.querySelector('.folia-style-name')?.textContent.trim()==='静止').click()`
+      );
+      await waitFor(
+        `(()=>{const bar=document.querySelector('.folia-controls .play-bar');return bar&&!bar.classList.contains('paper-surface')&&bar.style.getPropertyValue('--fill-color')==='rgb(61, 49, 147)'})()`,
+        'original song palette restored after leaving paper'
+      );
+      assert.equal(await evaluate(`!!document.querySelector('.folia-paper-stage')`), false);
+      await evaluate(`document.querySelector('.control-btn[title="歌词动画"]').click()`);
+      await waitFor(`!!document.querySelector('.folia-style-item')`, 'animation menu after switch');
+      await evaluate(
+        `[...document.querySelectorAll('.folia-style-item')].find(el=>el.querySelector('.folia-style-name')?.textContent.trim()==='我的青春').click()`
+      );
+      await waitFor(
+        `!!document.querySelector('.folia-controls .play-bar.paper-surface')&&document.querySelector('.exam-stage')?.dataset.examFonts==='ready'`,
+        'paper palette reapplied after switching back'
+      );
+      await call('Emulation.clearDeviceMetricsOverride', {});
+      const logPath = path.join(profile, 'logs', 'playback.log');
+      await delay(150);
+      const events = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line)];
+          } catch {
+            return [];
+          }
+        });
+      assert.equal(
+        events.filter((e) => e.event === 'playback.request' && e.data.requested?.id === 989100)
+          .length,
+        1,
+        'Rendering and seeking do not restart playback'
+      );
+      assert.equal(
+        events.some(
+          (e) =>
+            e.event === 'app.unhandled-rejection' ||
+            e.event === 'audio.load-error' ||
+            e.event === 'visualizer.render-error'
+        ),
+        false
+      );
+      fs.writeFileSync(
+        path.join(auditDir, 'exam-events.json'),
+        JSON.stringify({ measurements, paper, paperControls, events }, null, 2)
+      );
+      console.log(
+        'PASS exam selector, approved essay, interleaved notes, drawings, score 0, paper controls, real playback, timed ink, pause, seek, pagination and 1200/1800/4K layout'
+      );
+      return;
+    }
     const navigationAuditArg = process.argv.find((arg) =>
       arg.startsWith('--navigation-audit-output=')
     );
@@ -369,6 +795,18 @@ async function main() {
         ),
         true
       );
+      // Retries below clear the fixture URL and resolve again. Keep them off real online sources:
+      // fake fixture names can match unrelated songs, which the disk cache would then keep.
+      const settings = core.replace("get('playerCore')", "get('settings')");
+      profileFixtures['/navigation-source'] = { code: 200, data: [{ code: 404, url: null }] };
+      await evaluate(`(()=>{
+        (${settings}).setSetData({enableMusicUnblock:false,enabledMusicSources:[]});
+        const open=XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open=function(method,url,...rest){
+          if(new URL(url,location.href).pathname==='/song/url/v1')url=${JSON.stringify(`http://127.0.0.1:${server.address().port}/fixture/navigation-source`)};
+          return open.call(this,method,url,...rest);
+        };
+      })()`);
       // Pass an actual UI event: it must never be used as a retry count.
       await evaluate(
         `(()=>{const p=${playlist};p.$patch({playList:${JSON.stringify([a, bad])},playListIndex:0,playMode:0});void p.nextPlay(new MouseEvent('click'))})()`
@@ -380,20 +818,63 @@ async function main() {
         .at(-1);
       assert.equal(lastRequest.data.trigger, 'playlist-retry');
       assert.equal(lastRequest.data.retrySourceFailures, false);
-      // The current navigation may continue after removing its own failed entry.
+      const missing = song(999105);
+      await evaluate(`(()=>{
+        const p=${playlist};
+        p.$patch({playList:${JSON.stringify([a, missing, c])},playListIndex:0,playMode:0});
+        void p.nextPlay();
+      })()`);
+      await waitFor(
+        `(${core}).playMusic.id===999103&&(${core}).playbackStatus==='playing'`,
+        'playable next track after missing source'
+      );
+      const missingEvents = readEvents().filter((e) => e.data.requested?.id === missing.id);
+      // The parser already retried the source; a playlist retry would only hit its cooldown.
+      assert.deepEqual(
+        missingEvents.filter((e) => e.event === 'playback.request').map((e) => e.data.trigger),
+        ['playlist-next']
+      );
+      const failures = missingEvents.filter((e) => e.event === 'playback.failed');
+      assert.deepEqual(
+        failures.map((e) => e.data.stage),
+        ['missing-source']
+      );
+      assert.ok(failures.every((e) => Number.isFinite(e.data.elapsedMs)));
+      const summary = missingEvents.find((e) => e.event === 'playlist.advance-failed');
+      assert.equal(summary.data.action, 'skip');
+      assert.equal(summary.data.attempts, 1);
+      assert.equal(summary.data.requestId, failures.at(-1).data.requestId);
+      // A failed previous song stays in the user's list; the index follows the song on screen.
+      // Runs while the official URL is stubbed and unblocking is off, so the refreshed retry
+      // cannot reach real online sources.
       await evaluate(
         `(()=>{const p=${playlist};p.$patch({playList:${JSON.stringify([bad, a])},playListIndex:1,playMode:0});void p.prevPlay()})()`
       );
       await waitFor(
-        `(${core}).playMusic.id===999101&&(${core}).playbackStatus==='playing'&&(${playlist}).playList.length===1`,
-        'previous navigation continues past an unavailable song'
+        `(${core}).playMusic.id===999102&&(${core}).playbackStatus==='failed'&&(${playlist}).playListIndex===0`,
+        'previous navigation stops on the unavailable song'
+      );
+      assert.equal(await evaluate(`(${playlist}).playList.length`), 2, 'Failed song is kept');
+      const prevRequests = readEvents().filter(
+        (e) => e.event === 'playback.request' && e.data.requested?.id === 999102
+      );
+      assert.deepEqual(
+        prevRequests.slice(-2).map((e) => e.data.trigger),
+        ['request', 'playlist-retry'],
+        'An audio failure gets one refreshed retry'
+      );
+      profileFixtures['/navigation-source'] = { code: 200, data: [{ code: 200, url: audioUrl }] };
+      await evaluate(`(${playlist}).setPlay(${JSON.stringify(missing)})`);
+      await waitFor(
+        `(${core}).playMusic.id===999105&&(${core}).playbackStatus==='playing'`,
+        'manual retry after the source becomes available'
       );
       fs.writeFileSync(
         path.join(auditDir, 'navigation-events.json'),
         JSON.stringify(readEvents(), null, 2)
       );
       console.log(
-        'PASS stale next/previous retries cannot replace a new selection; UI events and automatic retry cooldown remain bounded'
+        'PASS stale navigation, retry cooldown, kept failed previous song, immediate missing-source skip, and manual recovery'
       );
       return;
     }
@@ -405,12 +886,25 @@ async function main() {
         .find((arg) => arg.startsWith('--live-tracks-file='))
         ?.slice('--live-tracks-file='.length);
       assert.ok(fixtureFile, 'Live track metadata file is required');
+      // Optional: --live-track-ids=1,2 --live-sources=kuwo,pyncmd --live-min-playing=N
+      // --live-replay-cached (replay the first song once its disk cache is written).
+      const optionList = (name) =>
+        process.argv
+          .find((arg) => arg.startsWith(`--${name}=`))
+          ?.slice(name.length + 3)
+          .split(',')
+          .filter(Boolean);
+      const trackIds = optionList('live-track-ids')?.map(Number) ?? [
+        559227860, 1330348068, 1297086004
+      ];
+      const liveSources = optionList('live-sources') ?? ['kugou', 'migu', 'pyncmd'];
+      const minPlaying = Number(optionList('live-min-playing')?.[0] ?? 2);
       const tracks = JSON.parse(fs.readFileSync(fixtureFile, 'utf8')).filter((s) =>
-        [559227860, 1330348068, 1297086004].includes(s.id)
+        trackIds.includes(s.id)
       );
       const settings = core.replace("get('playerCore')", "get('settings')");
       await evaluate(
-        `(${settings}).setSetData({enabledMusicSources:['kugou','migu','pyncmd'],enableMusicUnblock:true,musicQuality:'higher'})`
+        `(${settings}).setSetData({enabledMusicSources:${JSON.stringify(liveSources)},enableMusicUnblock:true,musicQuality:'higher'})`
       );
       await evaluate(
         `(()=>{const orig=AudioContext.prototype.createMediaElementSource;AudioContext.prototype.createMediaElementSource=function(media){globalThis.__liveMedia=media;return orig.call(this,media)};window.api.miniTray()})()`
@@ -434,14 +928,47 @@ async function main() {
         results.push(result);
         console.log('LIVE_TRACK', JSON.stringify(result));
       }
-      const events = fs
-        .readFileSync(path.join(profile, 'logs', 'playback.log'), 'utf8')
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line));
+      const readLiveEvents = () =>
+        fs
+          .readFileSync(path.join(profile, 'logs', 'playback.log'), 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+      let replay;
+      if (process.argv.includes('--live-replay-cached') && results[0]?.loaded) {
+        const first = tracks.find((t) => t.id === results[0].id);
+        const deadline = Date.now() + 60000;
+        while (
+          Date.now() < deadline &&
+          !readLiveEvents().some(
+            (e) => e.event === 'cache.downloaded' && e.data.songId === first.id
+          )
+        )
+          await delay(500);
+        const loaded = await evaluate(`(${core}).handlePlayMusic(${JSON.stringify(first)},true)`);
+        if (loaded)
+          await waitFor(
+            `(${core}).playbackStatus==='playing'&&__liveMedia&&!__liveMedia.paused`,
+            'cached replay playback'
+          );
+        const requestId = readLiveEvents()
+          .filter((e) => e.event === 'playback.request' && e.data.requested?.id === first.id)
+          .at(-1)?.data.requestId;
+        const before = await evaluate(`globalThis.__liveMedia?.currentTime||0`);
+        await delay(4000);
+        const after = await evaluate(`globalThis.__liveMedia?.currentTime||0`);
+        const routes = readLiveEvents()
+          .filter((e) => e.data?.requestId === requestId && e.event === 'source.route')
+          .map((e) => e.data.route);
+        replay = { id: first.id, loaded, requestId, routes, advancedSeconds: after - before };
+        console.log('LIVE_REPLAY', JSON.stringify(replay));
+        assert.deepEqual(routes, ['disk-cache'], 'Replay is served from the disk cache');
+        assert.ok(replay.advancedSeconds > 3, 'Cached replay actually plays');
+      }
+      const events = readLiveEvents();
       fs.writeFileSync(
         path.join(auditDir, 'live-events.json'),
-        JSON.stringify({ results, events }, null, 2)
+        JSON.stringify({ results, replay, events }, null, 2)
       );
       assert.ok(
         results.filter(
@@ -450,8 +977,8 @@ async function main() {
             r.after.phase === 'playing' &&
             r.after.id === r.id &&
             r.after.time - r.before.time > 4
-        ).length >= 2,
-        'At least two real network songs actually advance'
+        ).length >= minPlaying,
+        `At least ${minPlaying} real network songs actually advance`
       );
       assert.equal(
         events.some(
@@ -621,6 +1148,12 @@ async function main() {
     if (backgroundAuditArg) {
       const auditDir = backgroundAuditArg.slice('--background-audit-output='.length);
       fs.mkdirSync(auditDir, { recursive: true });
+      if (mediaDetail) {
+        mediaAudit = {
+          file: path.join(auditDir, 'chromium-media.json'),
+          observer: createMediaObserver()
+        };
+      }
       const measurements = [];
       const phaseMs = Number(
         process.argv
@@ -644,19 +1177,37 @@ async function main() {
         .find((arg) => arg.startsWith('--background-sources='))
         ?.slice('--background-sources='.length);
       assert.ok(phaseMs >= 1000 && phaseMs <= 60000 && seek >= 0);
+      if (simulateInputWait) {
+        assert.ok(mediaAudit && sourceFilter === 'network' && !realAudio && !seek);
+      }
       const file = path.join(profile, realAudio ? 'background-test.mp3' : 'background-test.wav');
       fs.writeFileSync(file, realAudio || pulseWav(96));
       const localUrl = `local:///${encodeURIComponent(file.replace(/\\/g, '/'))}`;
-      const networkUrl = realAudio
-        ? audioUrl.replace('/song.wav', '/real.mp3')
-        : audioUrl + '?bpm=96';
+      const networkUrl = simulateInputWait
+        ? audioUrl.replace('/song.wav', '/input-wait.wav?bpm=96')
+        : realAudio
+          ? audioUrl.replace('/song.wav', '/real.mp3')
+          : audioUrl + '?bpm=96';
       for (const [index, url] of [networkUrl, localUrl].entries()) {
         if (sourceFilter && sourceFilter !== (index ? 'local' : 'network')) continue;
+        const source = index ? 'local' : 'network';
         if (index) {
           await evaluate(
             `(()=>{const c=${core};c.$patch({playMusic:{},playMusicUrl:''});c.$persist()})()`
           );
           await restart();
+        }
+        if (mediaAudit) {
+          await call('Performance.enable', { timeDomain: 'timeTicks' });
+          const beforeEpochMs = Date.now();
+          const { metrics } = await call('Performance.getMetrics', {});
+          const afterEpochMs = Date.now();
+          mediaAudit.observer.markSource(source, {
+            chromeTimestampSeconds: metrics.find(({ name }) => name === 'Timestamp')?.value,
+            beforeEpochMs,
+            afterEpochMs
+          });
+          await call('Media.enable', {});
         }
         await evaluate(
           `(()=>{const orig=AudioContext.prototype.createMediaElementSource;AudioContext.prototype.createMediaElementSource=function(media){globalThis.__backgroundMedia=media;return orig.call(this,media)}})()`
@@ -670,7 +1221,11 @@ async function main() {
           primaryColor: '#eeeeee',
           ar: [],
           al: { name: '' },
-          lyric: { loadState: 'ready', lrcTimeArray: [], lrcArray: [] }
+          lyric: {
+            loadState: 'ready',
+            lrcTimeArray: [0],
+            lrcArray: [{ text: 'Background test', startTime: 0, duration: 20000 }]
+          }
         };
         if (seek)
           await evaluate(
@@ -691,9 +1246,10 @@ async function main() {
           await delay(400);
           const snapshot = () =>
             evaluate(
-              `({time:performance.now(),position:__backgroundMedia.currentTime,visibility:document.visibilityState,paused:__backgroundMedia.paused,request:(${core}).playMusic.id})`
+              `({time:performance.now(),epochMs:Date.now(),position:__backgroundMedia.currentTime,visibility:document.visibilityState,paused:__backgroundMedia.paused,request:(${core}).playMusic.id})`
             );
           const from = await snapshot();
+          mediaAudit?.observer.markWindow(mode, 'start', from);
           assert.equal(from.paused, false, 'Test audio remains playing after its initial seek');
           if (seek)
             assert.ok(
@@ -702,8 +1258,9 @@ async function main() {
             );
           await delay(phaseMs);
           const to = await snapshot();
+          mediaAudit?.observer.markWindow(mode, 'end', to);
           const row = {
-            source: index ? 'local' : 'network',
+            source,
             mode,
             from,
             to,
@@ -739,6 +1296,27 @@ async function main() {
         sourceFilter ? 1 : 2,
         'Window changes do not restart playback'
       );
+      if (mediaAudit) {
+        const { records } = mediaAudit.observer.snapshot();
+        assert.ok(
+          records.some((record) => record.name === 'kPlay'),
+          'Chromium Media observed play'
+        );
+        if (simulateInputWait) {
+          const started = records.find((record) => record.pipelineState === 'kStarting');
+          const playing = records.find(
+            (record) => record.playerId === started?.playerId && record.pipelineState === 'kPlaying'
+          );
+          assert.ok(
+            playing?.browserTimestampSeconds - started?.browserTimestampSeconds >= 6,
+            'Chromium Media observed startup waiting for the delayed HTTP body'
+          );
+          console.log(
+            'PASS Chromium Media captured a known startup input wait and normal play after delivery'
+          );
+          return;
+        }
+      }
       console.log(
         'PASS foreground/minimized/tray playback of network and local audio without restart'
       );
@@ -1449,7 +2027,7 @@ async function main() {
         process.argv.find((arg) => arg.startsWith('--lyric-live-id='))?.split('=')[1]
       );
       if (liveId) {
-        const response = await fetch('http://127.0.0.1:30488/lyric/new?id=' + liveId);
+        const response = await fetch(`http://127.0.0.1:${musicApiPort}/lyric/new?id=${liveId}`);
         assert.ok(response.ok, 'Live lyric endpoint responds');
         lyricFixtures.set(liveId, { delay: 300, data: await response.json() });
         await evaluate(
@@ -2011,12 +2589,25 @@ async function main() {
     }
     throw error;
   } finally {
+    if (mediaAudit) {
+      try {
+        fs.writeFileSync(mediaAudit.file, JSON.stringify(mediaAudit.observer.snapshot(), null, 2));
+      } catch (error) {
+        console.warn('Chromium Media detail:', error.message);
+      }
+    }
     socket?.close();
-    app.kill();
+    app?.kill();
     server.close();
     await delay(1500);
     try {
-      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 300 });
+      const resolved = fs.realpathSync(profile);
+      if (
+        path.dirname(resolved) === tempRoot &&
+        path.basename(resolved).startsWith('alger-playback-smoke-')
+      ) {
+        fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 4, retryDelay: 300 });
+      }
     } catch (error) {
       console.warn('Temporary profile cleanup:', error.message);
     }

@@ -7,6 +7,7 @@ import homeRouter from '@/router/home';
 import { useMenuStore } from '@/store/modules/menu';
 import type { SettingsData } from '@/types/settings';
 import { isElectron } from '@/utils';
+import { migrateMusicSources } from '@/utils/musicSourceMigration';
 import {
   applyTheme,
   getCurrentTheme,
@@ -69,6 +70,10 @@ export const useSettingsStore = defineStore('settings', () => {
 
     // 合并默认设置和保存的设置
     const mergedSettings = mergeWith({}, setDataDefault, savedSettings, customizer) as SettingsData;
+
+    // 按保存的原始设置判断是否需要迁移（合并后的结果已带上新默认值，无法区分）
+    const sourceMigration = migrateMusicSources(savedSettings);
+    if (sourceMigration) Object.assign(mergedSettings, sourceMigration);
 
     // 更新设置并返回
     setSetData(mergedSettings);

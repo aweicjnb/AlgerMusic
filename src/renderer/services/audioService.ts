@@ -22,7 +22,6 @@ import { playbackMediaUrl } from '../../shared/localMedia';
 import type { PlaybackLogData } from '../../shared/playbackLog';
 
 const LONG_BUFFER_MS = 2_000;
-const PLAYBACK_SAMPLE_MS = 30_000;
 const MEDIA_ERROR_REASONS: Record<number, string> = {
   1: 'aborted',
   2: 'network',
@@ -1219,7 +1218,6 @@ class AudioService {
     let bufferingEventAt: number | undefined;
     let longBufferTimer: number | undefined;
     let firstPlaying = true;
-    let lastSampleAt = performance.now();
     let previousClock: AudioClockSample | undefined;
     let nextClockSnapshotAt = performance.now() + 5000;
     let lastClockAnomalyAt = -Infinity;
@@ -1310,13 +1308,6 @@ class AudioService {
         return;
       }
 
-      if (event.type === 'timeupdate') {
-        if (!media.paused && now - lastSampleAt >= PLAYBACK_SAMPLE_MS) {
-          lastSampleAt = now;
-          logPlayback('audio.progress', eventState());
-        }
-        return;
-      }
       if (event.type === 'stalled') {
         logPlayback('audio.fetch-stalled', eventState());
         return;
@@ -1345,7 +1336,6 @@ class AudioService {
       }
       if (event.type === 'playing' && firstPlaying) {
         firstPlaying = false;
-        lastSampleAt = now;
         logPlayback('audio.first-playing', eventState());
       }
       if (bufferingSince !== undefined) {
@@ -1388,8 +1378,7 @@ class AudioService {
       'error',
       'seeking',
       'seeked',
-      'ratechange',
-      'timeupdate'
+      'ratechange'
     ];
     for (const event of events) {
       media.addEventListener(event, onMediaEvent, { signal: controller.signal });

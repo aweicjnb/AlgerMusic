@@ -19,6 +19,7 @@ import {
   type LyricRequestOptions
 } from '@/utils/lyricState';
 import { audioSourceKind, logPlayback, playbackErrorFields } from '@/utils/playbackLog';
+import { isPlaybackUrlExpired, ONLINE_URL_TTL_MS } from '@/utils/playbackUrl';
 import { parseLyrics as parseYrcLyrics } from '@/utils/yrcParser';
 
 import type { PlaybackLogData } from '../../shared/playbackLog';
@@ -43,6 +44,12 @@ const getSongArtistText = (songData: SongResult): string => {
   return '';
 };
 
+// 主进程据此拒绝时长明显不足的缓存（例如被缓存下来的 30 秒试听片段）。
+const expectedDurationMs = (songData: SongResult): number | undefined => {
+  const duration = Number(songData.dt ?? songData.duration);
+  return Number.isFinite(duration) && duration > 0 ? duration : undefined;
+};
+
 const resolveCachedPlaybackUrl = async (
   url: string | null | undefined,
   songData: SongResult,
@@ -59,6 +66,7 @@ const resolveCachedPlaybackUrl = async (
       url,
       title: songData.name,
       artist: getSongArtistText(songData),
+      expectedDurationMs: expectedDurationMs(songData),
       requestId
     })) as DiskCacheResolveResult;
 
@@ -71,6 +79,29 @@ const resolveCachedPlaybackUrl = async (
   }
 
   return url;
+};
+
+/**
+ * 查找已完整缓存到磁盘的歌曲。命中时无需再请求任何音源，听过的歌不受音源故障影响。
+ */
+const findDiskCachedSong = async (
+  songData: SongResult,
+  requestId?: string
+): Promise<string | null> => {
+  const songId = Number(songData.id);
+  if (!isElectron || !Number.isSafeInteger(songId) || songId <= 0) return null;
+  try {
+    const result = (await window.electron.ipcRenderer.invoke('get-cached-music-file', {
+      songId,
+      source: songData.source,
+      expectedDurationMs: expectedDurationMs(songData),
+      requestId
+    })) as { url?: string | null } | undefined;
+    return typeof result?.url === 'string' && result.url ? result.url : null;
+  } catch (error) {
+    if (requestId) logPlayback('cache.lookup-error', { requestId, ...playbackErrorFields(error) });
+    return null;
+  }
 };
 
 /**
@@ -139,6 +170,17 @@ export const getSongUrl = async (
     if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
       console.log(`[getSongUrl] 请求已失效: ${requestId}`);
       throw new Error('Request cancelled');
+    }
+
+    if (!isDownloaded && !songData.playMusicUrl) {
+      const cachedUrl = await findDiskCachedSong(songData, requestId);
+      if (requestId && !playbackRequestManager.isRequestValid(requestId)) {
+        throw new Error('Request cancelled');
+      }
+      if (cachedUrl) {
+        logSource('disk-cache');
+        return cachedUrl;
+      }
     }
 
     if (songData.playMusicUrl) {
@@ -537,12 +579,10 @@ export const useSongDetail = () => {
       throw new Error('Request cancelled');
     }
 
-    if (playMusic.expiredAt && playMusic.expiredAt < Date.now()) {
-      // 本地音乐（local:// 协议）不会过期，跳过清除
-      if (!playMusic.playMusicUrl?.startsWith('local://')) {
-        console.info(`歌曲已过期，重新获取: ${playMusic.name}`);
-        playMusic.playMusicUrl = undefined;
-      }
+    // 本地音乐（local:// 协议）不会过期
+    if (isPlaybackUrlExpired(playMusic)) {
+      console.info(`歌曲已过期，重新获取: ${playMusic.name}`);
+      playMusic.playMusicUrl = undefined;
     }
 
     try {
@@ -555,9 +595,13 @@ export const useSongDetail = () => {
         throw new Error('Request cancelled');
       }
 
-      playMusic.createdAt = Date.now();
-      // 半小时后过期
-      playMusic.expiredAt = playMusic.createdAt + 1800000;
+      // 只有本次拿到地址才重新计时；没取到地址时不能留下“仍有效”的过期时间。
+      if (playMusicUrl && playMusicUrl !== playMusic.playMusicUrl) {
+        playMusic.createdAt = Date.now();
+        playMusic.expiredAt = playMusic.createdAt + ONLINE_URL_TTL_MS;
+      } else if (!playMusicUrl) {
+        playMusic.expiredAt = undefined;
+      }
       const { backgroundColor, primaryColor } =
         playMusic.backgroundColor && playMusic.primaryColor
           ? playMusic

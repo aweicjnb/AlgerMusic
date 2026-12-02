@@ -12,6 +12,7 @@ import { preloadService } from '@/services/preloadService';
 import type { SongResult } from '@/types/music';
 import { getImgUrl } from '@/utils';
 import { audioSourceKind, logPlayback, logTrack, playbackErrorFields } from '@/utils/playbackLog';
+import { canRefreshPlaybackUrl, isPlaybackUrlExpired } from '@/utils/playbackUrl';
 import { performShuffle, preloadCoverImage } from '@/utils/playerUtils';
 
 import { useIntelligenceModeStore } from './intelligenceMode';
@@ -90,7 +91,11 @@ export const usePlaylistStore = defineStore(
     // 连续失败计数器（用于防止无限循环）
     const consecutiveFailCount = ref(0);
     const MAX_CONSECUTIVE_FAILS = 5; // 最大连续失败次数
-    const SINGLE_TRACK_MAX_RETRIES = 3; // 单曲最大重试次数
+    const SINGLE_TRACK_MAX_RETRIES = 3; // 单曲最大重试次数（音频加载失败时刷新地址再试）
+    // 取不到音源时解析器已在主进程重试过；歌单层再试只会命中刚写入的失败冷却，
+    // 白白多等一秒，所以直接跳到下一首。
+    const MISSING_SOURCE_MAX_RETRIES = 0;
+    const PREV_TRACK_MAX_RETRIES = 1;
     let navigationVersion = 0;
 
     // ==================== Computed ====================
@@ -114,8 +119,13 @@ export const usePlaylistStore = defineStore(
         const detailedSongs = await Promise.all(
           songs.map(async (song: SongResult) => {
             try {
-              if (!song.playMusicUrl || (song.source === 'netease' && !song.backgroundColor)) {
-                return await getSongDetail(song);
+              // 列表里留着的旧地址可能早已失效（日志中有 90 分钟前的地址被拿去预加载）
+              if (
+                !song.playMusicUrl ||
+                isPlaybackUrlExpired(song) ||
+                (song.source === 'netease' && !song.backgroundColor)
+              ) {
+                return await getSongDetail({ ...song });
               }
               return song;
             } catch (error) {
@@ -167,6 +177,21 @@ export const usePlaylistStore = defineStore(
                 ...playbackErrorFields(error)
               });
               // Preload failure must not fail or restart the currently playing song.
+              // 但这个地址已证实不可用，清掉它，轮到这首歌时重新获取。
+              const index = playList.value.findIndex(
+                (item) =>
+                  item.id === preloadTrack.id &&
+                  item.source === preloadTrack.source &&
+                  item.playMusicUrl === preloadTrack.playMusicUrl
+              );
+              if (index !== -1 && canRefreshPlaybackUrl(preloadTrack)) {
+                playList.value[index] = {
+                  ...playList.value[index],
+                  playMusicUrl: undefined,
+                  expiredAt: undefined
+                };
+                triggerRef(playList);
+              }
             }
           }
           if (nextSong.picUrl) {
@@ -483,7 +508,7 @@ export const usePlaylistStore = defineStore(
         const nextSong = { ...playList.value[nowPlayListIndex] };
 
         // 同一首歌重试时强制刷新在线 URL，避免卡在失效链接上
-        if (singleTrackRetryCount > 0 && !nextSong.playMusicUrl?.startsWith('local://')) {
+        if (singleTrackRetryCount > 0 && canRefreshPlaybackUrl(nextSong)) {
           nextSong.playMusicUrl = undefined;
           nextSong.expiredAt = undefined;
         }
@@ -502,7 +527,7 @@ export const usePlaylistStore = defineStore(
         const pending = playerCore.handlePlayMusic(
           nextSong,
           true,
-          singleTrackRetryCount ? 'playlist-retry' : 'request'
+          singleTrackRetryCount ? 'playlist-retry' : 'playlist-next'
         );
         const requestId = playbackRequestManager.getCurrentRequestId();
         const current = () =>
@@ -527,11 +552,10 @@ export const usePlaylistStore = defineStore(
         } else {
           console.error(`[nextPlay] 播放失败: ${nextSong.name}`);
 
-          // 单曲重试逻辑
-          if (singleTrackRetryCount < SINGLE_TRACK_MAX_RETRIES) {
-            console.log(
-              `[nextPlay] 单曲重试 ${singleTrackRetryCount + 1}/${SINGLE_TRACK_MAX_RETRIES}`
-            );
+          const missingSource = playerCore.failedTrackId === nextSong.id;
+          const retryLimit = missingSource ? MISSING_SOURCE_MAX_RETRIES : SINGLE_TRACK_MAX_RETRIES;
+          if (singleTrackRetryCount < retryLimit) {
+            console.log(`[nextPlay] 单曲重试 ${singleTrackRetryCount + 1}/${retryLimit}`);
             // 不更新索引，重试同一首歌
             setTimeout(() => {
               if (current()) void _nextPlay(singleTrackRetryCount + 1, version);
@@ -543,10 +567,25 @@ export const usePlaylistStore = defineStore(
               `[nextPlay] 单曲重试用尽，连续失败计数: ${consecutiveFailCount.value}/${MAX_CONSECUTIVE_FAILS}`
             );
 
+            const hasNextTrack =
+              playList.value.length > 1 &&
+              (playMode.value !== 0 || nowPlayListIndex < playList.value.length - 1);
+            logPlayback('playlist.advance-failed', {
+              requestId,
+              requested: logTrack(nextSong),
+              reason: missingSource ? 'missing-source' : 'playback-failed',
+              attempts: singleTrackRetryCount + 1,
+              action: hasNextTrack ? 'skip' : 'stop'
+            });
+
             if (playList.value.length > 1) {
               // 更新索引到失败的歌曲位置，这样下次递归调用会继续往下
               playListIndex.value = nowPlayListIndex;
-              getMessage().warning(i18n.global.t('player.parseFailedPlayNext'));
+              if (hasNextTrack) {
+                getMessage().warning(i18n.global.t('player.parseFailedPlayNext'));
+              } else if (missingSource) {
+                getMessage().error(i18n.global.t('player.sourceUnavailable'));
+              }
 
               // 延迟后尝试下一首（重置单曲重试计数）
               setTimeout(() => {
@@ -554,7 +593,9 @@ export const usePlaylistStore = defineStore(
               }, 500);
             } else {
               // 只有一首歌且失败
-              getMessage().error(i18n.global.t('player.playFailed'));
+              getMessage().error(
+                i18n.global.t(missingSource ? 'player.sourceUnavailable' : 'player.playFailed')
+              );
               playerCore.setIsPlay(false);
             }
           }
@@ -569,10 +610,11 @@ export const usePlaylistStore = defineStore(
 
     /**
      * 上一首
+     * 播放失败时保留歌单内容：取不到音源往往只是暂时的，不能因此把歌从用户的列表里删掉。
      */
     const _prevPlay = async (version: number) => {
       try {
-        if (playList.value.length === 0) {
+        if (version !== navigationVersion || playList.value.length === 0) {
           return;
         }
 
@@ -587,71 +629,48 @@ export const usePlaylistStore = defineStore(
           `[prevPlay] 尝试播放上一首: ${prevSong.name}, 索引: ${currentIndex} -> ${nowPlayListIndex}`
         );
 
-        let success = false;
-        let retryCount = 0;
-        const maxRetries = 2;
+        let missingSource = false;
+        for (let attempt = 0; attempt <= PREV_TRACK_MAX_RETRIES; attempt++) {
+          if (attempt > 0) {
+            // 音频加载失败时换一个新地址再试
+            if (canRefreshPlaybackUrl(prevSong)) {
+              prevSong.playMusicUrl = undefined;
+              prevSong.expiredAt = undefined;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            if (version !== navigationVersion) return;
+          }
 
-        // 先尝试播放歌曲，成功后再更新索引
-        while (!success && retryCount < maxRetries) {
-          if (version !== navigationVersion) return;
           const pending = playerCore.handlePlayMusic(
             prevSong,
             true,
-            retryCount ? 'playlist-retry' : 'request'
+            attempt ? 'playlist-retry' : 'request'
           );
           const requestId = playbackRequestManager.getCurrentRequestId();
-          success = await pending;
+          const success = await pending;
           if (
             version !== navigationVersion ||
             playbackRequestManager.getCurrentRequestId() !== requestId
           )
             return;
 
-          if (!success) {
-            retryCount++;
-            console.error(`播放上一首失败，尝试 ${retryCount}/${maxRetries}`);
-
-            if (retryCount >= maxRetries) {
-              console.error('多次尝试播放失败，将从播放列表中移除此歌曲');
-              const newPlayList = [...playList.value];
-              newPlayList.splice(nowPlayListIndex, 1);
-
-              if (newPlayList.length > 0) {
-                const keepCurrentIndexPosition = true;
-                setPlayList(newPlayList, keepCurrentIndexPosition);
-
-                if (newPlayList.length === 1) {
-                  playListIndex.value = 0;
-                } else {
-                  const newPrevIndex =
-                    (playListIndex.value - 1 + newPlayList.length) % newPlayList.length;
-                  playListIndex.value = newPrevIndex;
-                }
-
-                const continuationVersion = navigationVersion;
-                setTimeout(() => {
-                  if (
-                    continuationVersion === navigationVersion &&
-                    playbackRequestManager.getCurrentRequestId() === requestId
-                  )
-                    void _prevPlay(continuationVersion);
-                }, 300);
-                return;
-              } else {
-                console.error('播放列表为空，停止尝试');
-                break;
-              }
-            }
+          if (success) {
+            playListIndex.value = nowPlayListIndex;
+            console.log(`[prevPlay] 播放成功，索引已更新为: ${nowPlayListIndex}`);
+            return;
           }
+
+          // 取不到音源时解析器已重试过，立即再试只会命中失败冷却
+          missingSource = playerCore.failedTrackId === prevSong.id;
+          if (missingSource) break;
+          console.error(`播放上一首失败，尝试 ${attempt + 1}/${PREV_TRACK_MAX_RETRIES + 1}`);
         }
 
-        if (success) {
-          // 播放成功，更新索引
-          playListIndex.value = nowPlayListIndex;
-          console.log(`[prevPlay] 播放成功，索引已更新为: ${nowPlayListIndex}`);
-        } else {
-          console.error(`[prevPlay] 播放上一首失败，保持当前索引: ${currentIndex}`);
-          playerCore.setIsPlay(false);
+        // 界面已显示这首歌，索引与之对齐：再按上一首继续往前，按播放按钮可重试这首。
+        playListIndex.value = nowPlayListIndex;
+        playerCore.setIsPlay(false);
+        if (!missingSource) {
+          // 取不到音源时 handlePlayMusic 已经提示过，避免重复弹窗
           getMessage().error(i18n.global.t('player.playFailed'));
         }
       } catch (error) {
@@ -682,14 +701,11 @@ export const usePlaylistStore = defineStore(
           playListIndex: playListIndex.value
         });
 
-        // 检查URL是否已过期
-        if (song.expiredAt && song.expiredAt < Date.now()) {
-          // 本地音乐（local:// 协议）不会过期
-          if (!song.playMusicUrl?.startsWith('local://')) {
-            console.info(`歌曲URL已过期，重新获取: ${song.name}`);
-            song.playMusicUrl = undefined;
-            song.expiredAt = undefined;
-          }
+        // 检查URL是否已过期（本地音乐不会过期）
+        if (isPlaybackUrlExpired(song)) {
+          console.info(`歌曲URL已过期，重新获取: ${song.name}`);
+          song.playMusicUrl = undefined;
+          song.expiredAt = undefined;
         }
 
         // 如果是当前正在播放的音乐，则切换播放/暂停状态
@@ -732,9 +748,9 @@ export const usePlaylistStore = defineStore(
               const recoverSong = {
                 ...playerCore.playMusic,
                 isFirstPlay: true,
-                playMusicUrl: playerCore.playMusic.playMusicUrl?.startsWith('local://')
-                  ? playerCore.playMusic.playMusicUrl
-                  : undefined
+                playMusicUrl: canRefreshPlaybackUrl(playerCore.playMusic)
+                  ? undefined
+                  : playerCore.playMusic.playMusicUrl
               };
               const recovered = await playerCore.handlePlayMusic(recoverSong, true);
               if (!recovered) {
