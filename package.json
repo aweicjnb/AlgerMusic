@@ -112,7 +112,7 @@
     "lucide-react": "^1.48.0",
     "marked": "^15.0.12",
     "naive-ui": "^2.43.2",
-    "pinia": "^3.0.4",
+    "pinia": "^4.1.0",
     "pinyin-match": "^1.2.10",
     "pixi.js": "8.21.0",
     "postcss": "^8.5.6",
